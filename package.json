@@ -1,0 +1,10 @@
+{
+  "name": "voice-agent",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "npm run test --workspace=packages/core"
+  }
+}
