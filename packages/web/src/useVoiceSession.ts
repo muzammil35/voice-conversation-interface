@@ -52,7 +52,16 @@ function defaultWsUrl(): string {
 // playing (see VAD_PLAYBACK_STRICT_PROB below) rather than trusting Silero's
 // own threshold blindly in the one window where its "is this speech"
 // classification and "is this barge-in" question diverge.
-const VAD_MIN_SPEECH_MS = 200; // sustained-speech window before acting (was 150ms under the RMS gate)
+// onSpeechRealStart only fires once this many *cumulative* speech-classified
+// frames (32ms each) have been seen — a short "stop!"/"wait" barge-in
+// attempt that doesn't accumulate enough of them before going quiet gets
+// discarded as onVADMisfire instead, even though the model did detect real
+// speech, just not enough of it fast enough. 200ms (6 frames) measured as
+// needing 2-3 attempts in practice before it landed; 100ms (~3 frames) is
+// the responsive end of what still meaningfully filters a single click/cough
+// (see frame-processor.js's speechFrameCount logic — one bad frame can't
+// satisfy this on its own).
+const VAD_MIN_SPEECH_MS = 100;
 const VAD_PLAYBACK_STRICT_PROB = 0.8; // required confidence while TTS audio is audibly playing
 
 export interface VoiceSession {
