@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import { MicVAD } from "@ricky0123/vad-web";
 import type { BridgeState } from "@voice-agent/core";
 import { SAMPLE_RATE } from "./audio/constants";
 import { playEarcon } from "./audio/earcons";
@@ -12,34 +13,38 @@ function defaultWsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
-// Client-side VAD tuning. This is a coarse energy gate whose only job is to
-// decide *when to call interrupt()* — it doesn't need to be a good VAD,
-// just a fast and cheap one; the STT is what actually understands speech.
-// A short sustained-energy window (rather than a single loud chunk) avoids
-// a cough or a click firing a false barge-in. See README for measured
-// latency from speech onset to audio silence.
+// Client-side barge-in detection. Its only job is deciding *when to call
+// interrupt()* — it doesn't need to transcribe anything, just tell speech
+// apart from noise/silence/echo fast enough to feel responsive; the STT is
+// what actually understands what was said.
 //
-// A single hardcoded RMS threshold doesn't work across rooms/mics: set high
-// enough to ignore a noisy room, it also misses normal conversational
-// speech on a quiet one; set low enough to catch quiet speech, it also
-// catches residual echo of the assistant's own TTS leaking back into the
-// mic (getUserMedia's echoCancellation helps but isn't perfect, especially
-// on laptop speakers sitting right next to the mic). So the threshold is
-// calibrated against this session's actual ambient noise floor instead of
-// a magic number, and a further margin is applied only while audio is
-// actually playing out loud (the only window where echo leakage is
-// possible at all) — see VAD_PLAYBACK_ECHO_MARGIN below.
-const VAD_RMS_FLOOR = 280; // absolute minimum threshold even in a dead-silent room
-const VAD_THRESHOLD_MULTIPLIER = 2.0; // how far above the measured noise floor counts as speech
-const VAD_PLAYBACK_ECHO_MARGIN = 2.5; // extra multiplier while TTS audio is audibly playing — kept
-// high (net ~5x noise floor during playback, vs. only ~2x otherwise) so lowering the base
-// multiplier for quieter-speech sensitivity doesn't reopen the echo-triggered false positives
-// this margin was originally added to prevent — see the comment above.
-const VAD_CALIBRATION_MS = 400; // sampled once, right after connect, before the assistant ever speaks
-const CHUNK_MS = 20; // matches the mic worklet's post interval
-const VAD_CALIBRATION_CHUNKS = Math.ceil(VAD_CALIBRATION_MS / CHUNK_MS);
-const VAD_ONSET_MS = 150;
-const VAD_ONSET_CHUNKS = Math.ceil(VAD_ONSET_MS / CHUNK_MS);
+// This used to be a hand-rolled RMS energy gate against a single threshold,
+// calibrated against the room's ambient noise floor. That approach
+// fundamentally traded off two failure modes against the same one number:
+// raise it and normal conversational speech (especially through a laptop
+// mic with noiseSuppression attenuating it) stopped registering; lower it
+// and it also caught residual echo of the assistant's own TTS leaking back
+// into the mic. A real speech classifier doesn't have that tradeoff — it
+// can tell speech-shaped signal from noise at any volume — so this now
+// runs Silero VAD (a small ONNX model, ~15ms/frame on CPU) client-side via
+// onnxruntime-web/WASM, using the browser's existing mic stream and
+// AudioContext (see MicVAD.new() below) rather than opening a second one.
+// Assets live in public/vad/ — copied once from node_modules at integration
+// time (see git history), matching how the existing mic/playback worklets
+// are committed as static files rather than bundled.
+//
+// This does NOT solve the echo problem on its own: leaked TTS audio is
+// *also* genuinely speech (the assistant's own voice), and a speech
+// classifier can't tell "the user is talking" from "the room's speakers are
+// audible in the mic" by content alone — that needs an actual reference-
+// signal-aware double-talk detector, out of scope here. So the same
+// defensive pattern as the old RMS version is kept in a new form: a
+// stricter confidence bar applies only while assistant audio is actually
+// playing (see VAD_PLAYBACK_STRICT_PROB below) rather than trusting Silero's
+// own threshold blindly in the one window where its "is this speech"
+// classification and "is this barge-in" question diverge.
+const VAD_MIN_SPEECH_MS = 200; // sustained-speech window before acting (was 150ms under the RMS gate)
+const VAD_PLAYBACK_STRICT_PROB = 0.8; // required confidence while TTS audio is audibly playing
 
 export interface VoiceSession {
   connected: boolean;
@@ -61,18 +66,21 @@ export function useVoiceSession(): VoiceSession {
   const streamRef = useRef<MediaStream | null>(null);
   const stateRef = useRef<BridgeState>("idle");
   const transcriptStateRef = useRef(initialTranscriptState());
-  const speechChunkCountRef = useRef(0);
   const interruptFiredRef = useRef(false);
   const isPlayingRef = useRef(false);
   const ignoreIncomingAudioRef = useRef(false);
-  const vadThresholdRef = useRef(VAD_RMS_FLOOR);
-  const calibrationSumRef = useRef(0);
-  const calibrationCountRef = useRef(0);
-  const calibratedRef = useRef(false);
+  const micVadRef = useRef<MicVAD | null>(null);
+  const lastSpeechProbRef = useRef(0);
 
   const disconnect = useCallback(() => {
     wsRef.current?.close();
     wsRef.current = null;
+    // destroy() only tears down the VAD's own worklet node and releases the
+    // ONNX model — it doesn't stop the shared mic stream or close the
+    // shared AudioContext (see the pauseStream/audioContext options passed
+    // into MicVAD.new() below), so this must run before those are torn down.
+    void micVadRef.current?.destroy();
+    micVadRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     void ctxRef.current?.close();
@@ -82,12 +90,8 @@ export function useVoiceSession(): VoiceSession {
     stateRef.current = "idle";
     isPlayingRef.current = false;
     interruptFiredRef.current = false;
-    speechChunkCountRef.current = 0;
     ignoreIncomingAudioRef.current = false;
-    vadThresholdRef.current = VAD_RMS_FLOOR;
-    calibrationSumRef.current = 0;
-    calibrationCountRef.current = 0;
-    calibratedRef.current = false;
+    lastSpeechProbRef.current = 0;
   }, []);
 
   const connect = useCallback(async () => {
@@ -135,110 +139,83 @@ export function useVoiceSession(): VoiceSession {
     micSink.gain.value = 0;
     ctx.createMediaStreamSource(stream).connect(micNode).connect(micSink).connect(ctx.destination);
 
-    const runVad = (buffer: ArrayBuffer) => {
-      const samples = new Int16Array(buffer);
-      let sumSquares = 0;
-      for (let i = 0; i < samples.length; i++) sumSquares += samples[i] * samples[i];
-      const rms = Math.sqrt(sumSquares / samples.length);
-
-      // Calibrate against this session's actual ambient noise floor during
-      // the initial "listening" window, before the assistant has ever
-      // spoken — there's no echo risk yet, so whatever energy shows up here
-      // is genuinely room/mic noise, not TTS leakage. If a reply starts
-      // before calibration finishes (fast first turn), the floor constant
-      // is used as a fallback; that's an acceptable PoC edge case.
-      if (!calibratedRef.current) {
-        if (stateRef.current === "listening" && !assistantIsActive()) {
-          calibrationSumRef.current += rms;
-          calibrationCountRef.current += 1;
-          if (calibrationCountRef.current >= VAD_CALIBRATION_CHUNKS) {
-            const noiseFloor = calibrationSumRef.current / calibrationCountRef.current;
-            vadThresholdRef.current = Math.max(VAD_RMS_FLOOR, noiseFloor * VAD_THRESHOLD_MULTIPLIER);
-            calibratedRef.current = true;
-            console.log(`[barge-in] VAD calibrated: noiseFloor=${noiseFloor.toFixed(0)} threshold=${vadThresholdRef.current.toFixed(0)}`);
-          }
-        } else if (assistantIsActive()) {
-          // Reply started before calibration finished — stop waiting and
-          // fall back to the floor rather than calibrating against
-          // TTS-active audio, which would poison the noise floor.
-          calibratedRef.current = true;
-        }
-      }
-
-      // Extra margin only while audio is actually playing out loud: that's
-      // the one window where mic pickup of the assistant's own voice
-      // (imperfect echo cancellation) is possible at all. Before playback
-      // starts (e.g. "thinking") there's nothing to leak, so the base
-      // calibrated threshold stays sensitive to genuine early barge-in.
-      const threshold = isPlayingRef.current
-        ? vadThresholdRef.current * VAD_PLAYBACK_ECHO_MARGIN
-        : vadThresholdRef.current;
-
-      // A leaky counter, not a hard reset-on-any-dip: real speech has brief
-      // energy dips between syllables, and requiring every single 20ms
-      // chunk in the window to be loud made genuine barge-in attempts miss
-      // the threshold whenever one chunk dipped quiet. This still requires
-      // *net* sustained voice activity (a single loud blip decays back out
-      // over a few quiet chunks) without being fragile to normal speech
-      // texture.
-      const delta = rms > threshold ? 1 : -1;
-      speechChunkCountRef.current = Math.min(
-        VAD_ONSET_CHUNKS,
-        Math.max(0, speechChunkCountRef.current + delta),
-      );
-
-      // Generation/transport is usually much faster than real-time audio
-      // playback, so the bridge frequently finishes a whole reply and goes
-      // back to "listening" server-side while the client is still audibly
-      // playing several seconds of already-buffered audio. Gating solely on
-      // server state left that tail un-interruptible: talking over it did
-      // nothing, and the trailing audio kept playing while the new turn's
-      // reply started on top of it. `isPlayingRef` tracks the client's own
-      // playback queue (see the worklet's "drained" message) so this covers
-      // that tail too, not just the server-recognized speaking/thinking window.
-      if (assistantIsActive() && !interruptFiredRef.current && speechChunkCountRef.current >= VAD_ONSET_CHUNKS) {
-        console.log(
-          `[barge-in] VAD onset detected t=${performance.now().toFixed(1)}ms rms=${rms.toFixed(0)} ` +
-            `bridgeState=${stateRef.current} isPlaying=${isPlayingRef.current}`,
-        );
-        interruptFiredRef.current = true;
-        // Reset rather than leave this capped at the threshold: the leaky
-        // counter otherwise stays saturated for as long as you keep
-        // talking, so if the very next turn starts "thinking" while you're
-        // still mid-sentence (you just spoke to trigger it), the stale
-        // count would immediately clear VAD_ONSET_CHUNKS again on the next
-        // chunk and self-interrupt that brand new turn before it ever
-        // speaks. Resetting means the next barge-in needs its own fresh
-        // sustained window, same as the first one did.
-        speechChunkCountRef.current = 0;
-        // Flush locally first: this is what actually delivers "no audio
-        // tail" — it doesn't wait on a network round trip. The WS message
-        // tells the bridge so it can stop generating and resolve the
-        // pause/resume decision; that would be too slow to gate playback on.
-        playbackNode.port.postMessage({ type: "flush" });
-        isPlayingRef.current = false;
-        // The server may have already sent (and this socket may still be
-        // delivering) a few more audio chunks for the turn we just aborted
-        // — they were in flight before the interrupt message reached it.
-        // Drop those rather than let them resume playback right after the
-        // flush. It's safe to stop dropping as soon as the next "state"
-        // message arrives: the bridge only emits a state change after its
-        // speaking loop has stopped calling onAudioChunk for the aborted
-        // turn, and WS preserves per-connection message order, so no stale
-        // audio chunk can arrive after that state message.
-        ignoreIncomingAudioRef.current = true;
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "interrupt" }));
-      }
-    };
-
     function assistantIsActive(): boolean {
       return stateRef.current === "speaking" || stateRef.current === "thinking" || isPlayingRef.current;
     }
 
+    const triggerBargeIn = () => {
+      if (!assistantIsActive() || interruptFiredRef.current) return;
+      // Silero already classifies this as confident, sustained speech (see
+      // VAD_MIN_SPEECH_MS/onSpeechRealStart below), so this is only an
+      // *extra* bar — see the file-level comment on VAD_PLAYBACK_STRICT_PROB
+      // for why echo leakage during actual playback needs one at all.
+      if (isPlayingRef.current && lastSpeechProbRef.current < VAD_PLAYBACK_STRICT_PROB) return;
+      console.log(
+        `[barge-in] VAD onset detected t=${performance.now().toFixed(1)}ms prob=${lastSpeechProbRef.current.toFixed(2)} ` +
+          `bridgeState=${stateRef.current} isPlaying=${isPlayingRef.current}`,
+      );
+      interruptFiredRef.current = true;
+      // Flush locally first: this is what actually delivers "no audio
+      // tail" — it doesn't wait on a network round trip. The WS message
+      // tells the bridge so it can stop generating and resolve the
+      // pause/resume decision; that would be too slow to gate playback on.
+      playbackNode.port.postMessage({ type: "flush" });
+      isPlayingRef.current = false;
+      // The server may have already sent (and this socket may still be
+      // delivering) a few more audio chunks for the turn we just aborted
+      // — they were in flight before the interrupt message reached it.
+      // Drop those rather than let them resume playback right after the
+      // flush. It's safe to stop dropping as soon as the next "state"
+      // message arrives: the bridge only emits a state change after its
+      // speaking loop has stopped calling onAudioChunk for the aborted
+      // turn, and WS preserves per-connection message order, so no stale
+      // audio chunk can arrive after that state message.
+      ignoreIncomingAudioRef.current = true;
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "interrupt" }));
+    };
+
     micNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      runVad(event.data);
       if (ws.readyState === WebSocket.OPEN) ws.send(event.data);
     };
+
+    // Silero runs on its own MediaStreamAudioSourceNode tapping the same
+    // shared `stream` and `ctx` (Web Audio allows multiple independent
+    // source nodes off one MediaStream) — it does not touch the mic-capture
+    // worklet's own audio path above, which stays solely responsible for
+    // getting mic audio to the STT pipeline.
+    MicVAD.new({
+      model: "v5",
+      audioContext: ctx,
+      baseAssetPath: "/vad/",
+      onnxWASMBasePath: "/vad/",
+      minSpeechMs: VAD_MIN_SPEECH_MS,
+      // Reuse the mic stream we already have and never actually release it
+      // between pause/resume — this VAD instance's own lifecycle shouldn't
+      // fight with the STT pipeline's need for a continuously-open stream.
+      getStream: async () => stream,
+      pauseStream: async () => {},
+      resumeStream: async (s) => s,
+      ortConfig: (ort) => {
+        ort.env.logLevel = "error";
+        // Avoids requiring cross-origin isolation beyond what's already set
+        // up for the WASM binary itself (see vite.config.ts) — single
+        // thread is plenty for a model this small.
+        ort.env.wasm.numThreads = 1;
+      },
+      onFrameProcessed: (probs) => {
+        lastSpeechProbRef.current = probs.isSpeech;
+      },
+      onSpeechRealStart: triggerBargeIn,
+      onVADMisfire: () => console.log("[barge-in] VAD misfire (too short to count as real speech)"),
+    })
+      .then((vad) => {
+        micVadRef.current = vad;
+      })
+      .catch((err) => {
+        // Non-fatal: mic capture and STT keep working either way, this
+        // only disables local barge-in detection for the session.
+        console.error("[barge-in] Failed to initialize Silero VAD", err);
+      });
 
     ws.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
       if (typeof event.data === "string") {
