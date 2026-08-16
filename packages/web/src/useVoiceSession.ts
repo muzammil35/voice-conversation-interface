@@ -62,7 +62,19 @@ function defaultWsUrl(): string {
 // (see frame-processor.js's speechFrameCount logic — one bad frame can't
 // satisfy this on its own).
 const VAD_MIN_SPEECH_MS = 100;
-const VAD_PLAYBACK_STRICT_PROB = 0.8; // required confidence while TTS audio is audibly playing
+// Required confidence while TTS audio is audibly playing, on top of Silero
+// already having confirmed real sustained speech (onSpeechRealStart only
+// fires after minSpeechMs — see above). 0.8 was too strict in practice: it
+// silently rejected genuine "stop" barge-in attempts whose confirmed speech
+// frames were confident enough to pass minSpeechMs but not quite 0.8 at the
+// specific frame onSpeechRealStart fired on — indistinguishable in the old
+// logs from a real misfire (see the log line at the rejection site now).
+// 0.5 is a starting point, not a measured value — retune from what the
+// `[barge-in] Real speech confirmed but rejected...` log reports in
+// practice: raise it back up if the assistant's own voice starts
+// self-triggering again, lower it further if real attempts still get
+// rejected.
+const VAD_PLAYBACK_STRICT_PROB = 0.5;
 
 export interface VoiceSession {
   connected: boolean;
@@ -166,8 +178,20 @@ export function useVoiceSession(): VoiceSession {
       // Silero already classifies this as confident, sustained speech (see
       // VAD_MIN_SPEECH_MS/onSpeechRealStart below), so this is only an
       // *extra* bar — see the file-level comment on VAD_PLAYBACK_STRICT_PROB
-      // for why echo leakage during actual playback needs one at all.
-      if (isPlayingRef.current && lastSpeechProbRef.current < VAD_PLAYBACK_STRICT_PROB) return;
+      // for why echo leakage during actual playback needs one at all. Logged
+      // distinctly from onVADMisfire below: a rejection here means Silero
+      // *did* confirm real, sustained speech (onSpeechRealStart only fires
+      // after that), it just wasn't confident enough at this exact frame to
+      // clear the extra playback-only bar — a silent no-op here was
+      // indistinguishable from a genuine misfire and cost real barge-in
+      // attempts (e.g. "stop") with no way to tell which one had happened.
+      if (isPlayingRef.current && lastSpeechProbRef.current < VAD_PLAYBACK_STRICT_PROB) {
+        console.log(
+          `[barge-in] Real speech confirmed but rejected by playback-strict gate: ` +
+            `prob=${lastSpeechProbRef.current.toFixed(2)} < ${VAD_PLAYBACK_STRICT_PROB}`,
+        );
+        return;
+      }
       console.log(
         `[barge-in] VAD onset detected t=${performance.now().toFixed(1)}ms prob=${lastSpeechProbRef.current.toFixed(2)} ` +
           `bridgeState=${stateRef.current} isPlaying=${isPlayingRef.current}`,
