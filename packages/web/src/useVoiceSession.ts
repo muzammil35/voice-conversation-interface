@@ -228,6 +228,17 @@ export function useVoiceSession(): VoiceSession {
       onFrameProcessed: (probs) => {
         lastSpeechProbRef.current = probs.isSpeech;
       },
+      // vad-web's own default onSpeechStart/onSpeechEnd callbacks log
+      // unconditionally ("VAD | debug > Detected speech start/end", no way
+      // to quiet them via config) for every segment — real or not, and
+      // regardless of whether it's ever recognized as a genuine barge-in.
+      // They're easy to misread as the actual trigger signal since they use
+      // similar wording; overriding them as no-ops keeps the console to
+      // only the lines that mean something here: `[barge-in] VAD onset
+      // detected` (an interrupt actually fired) or `[barge-in] VAD misfire`
+      // (detected, but too short to count — see VAD_MIN_SPEECH_MS above).
+      onSpeechStart: () => {},
+      onSpeechEnd: () => {},
       onSpeechRealStart: triggerBargeIn,
       onVADMisfire: () => console.log("[barge-in] VAD misfire (too short to count as real speech)"),
     })
