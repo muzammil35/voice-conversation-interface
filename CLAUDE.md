@@ -185,6 +185,41 @@ Run tests: `npm test` (from repo root or `packages/core`). Typecheck: `npm run t
   latency-critical path and doesn't wait on the network; (2) send `{type:"interrupt"}` to the server
   so the bridge's actual state machine (pause/resume/stop decision) catches up asynchronously. The
   round trip would be too slow to gate audible playback on.
+  - **Fixed bug, found via manual testing with live providers**: `interruptFiredRef` (dedupes
+    repeat VAD onsets into one `interrupt()` send) was only ever cleared inside the WS `"state"`
+    handler, gated on `msg.state !== "speaking" && msg.state !== "thinking" && !isPlayingRef.current`.
+    Generation/transport routinely outrun real-time playback (same root cause as the
+    `interruptedWithNothingToResume` gap below), so the bridge frequently emits `"listening"`
+    before the client finishes draining its playback buffer. A barge-in attempt that lands in that
+    gap hits `Bridge.interrupt()` after the bridge has already moved on — the no-op branch that sets
+    `interruptedWithNothingToResume` and returns *without* emitting a `"state"` message. The
+    resulting utterance then starts a fresh turn via `processNewTurn`, whose first `"state"` messages
+    are `"thinking"` then `"speaking"` — both explicitly excluded from the old reset condition — so
+    `interruptFiredRef` stayed stuck `true` for the entire next reply, silently swallowing any real
+    barge-in attempt during it. Fixed by also clearing it from the playback worklet's `"drained"`
+    handler (the point where `isPlayingRef` actually goes false), keyed off the same
+    `assistantIsActive()` check both places now share instead of each re-deriving it inline.
+  - **Second, deeper bug in the same flag, also found via live testing** (console logging added
+    temporarily to `onFrameProcessed` to inspect raw Silero probabilities during a failed attempt —
+    since removed): the `"drained"`-handler fix above still wasn't enough. `triggerBargeIn` flushes
+    the playback worklet's queue *before* the next `process()` call, so `"drained"` never fires for a
+    flushed buffer at all — the very case that sets the flag is the one case its own reset path can't
+    catch. That left only the `"state"` handler's reset, which requires a `"state"` message to arrive
+    while `assistantIsActive()` is false — but `"thinking"`/`"speaking"` (the first messages of the
+    very next turn) both count as active, so under back-to-back turns that keep racing ahead of
+    playback (the common case here, not an edge case — see above), there may be no moment where a
+    `"state"` message lands while nothing is genuinely active. Observed live: `interruptFiredRef`
+    stuck `true` for ~2 turns in a row, silently swallowing every real barge-in attempt in that
+    window despite Silero reporting 0.6-0.99 confidence the whole time. Root cause of the design, not
+    just the implementation: the flag's job is deduping repeat `interrupt()` sends within *one
+    continuous user utterance* — that's a lifecycle question about the user's speech segment, not the
+    assistant's state, so tying its reset to assistant-side signals was solving the wrong problem.
+    Fixed by resetting it in Silero's own `onSpeechEnd`/`onVADMisfire` callbacks instead (both were
+    previously no-op/log-only) — the moment the user's segment genuinely ends, real barge-in or not.
+    The two assistant-state-based resets are left in place as a harmless redundant safety net
+    (Silero's own `speechRealStartFired` flag already prevents `onSpeechRealStart` from firing twice
+    within one segment regardless of this flag's value, so an early reset from them can't cause a
+    double `interrupt()` send).
 - `src/transcript.ts` — pure reducer for incremental transcript deltas. User deltas are STT interim
   results (each one replaces the prior partial with the full utterance-so-far); assistant deltas
   are LLM fragments that concatenate while `final: false`, then get replaced by the complete

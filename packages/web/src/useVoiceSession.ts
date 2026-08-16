@@ -130,7 +130,11 @@ export function useVoiceSession(): VoiceSession {
     setTranscript([]);
 
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      // noiseSuppression off: it was attenuating quieter speech before
+      // Silero ever saw it, working against the lowered
+      // positiveSpeechThreshold set below in MicVAD.new(). Trade-off: more
+      // raw noise/echo reaches the VAD unfiltered too.
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: true },
     });
     streamRef.current = stream;
 
@@ -154,7 +158,24 @@ export function useVoiceSession(): VoiceSession {
     const playbackNode = new AudioWorkletNode(ctx, "playback-processor", { outputChannelCount: [1] });
     playbackNode.connect(ctx.destination);
     playbackNode.port.onmessage = (event: MessageEvent<{ type: string }>) => {
-      if (event.data.type === "drained") isPlayingRef.current = false;
+      if (event.data.type === "drained") {
+        isPlayingRef.current = false;
+        // Playback just genuinely stopped. If the bridge already raced ahead
+        // to "listening"/"thinking"/"speaking"-for-the-next-turn while this
+        // tail was still draining (see assistantIsActive()'s doc comment),
+        // no further "state" message may ever arrive with the right shape to
+        // clear interruptFiredRef via the ws.onmessage handler below — that
+        // handler only clears it on states other than thinking/speaking, but
+        // the very next turn starts with exactly those states. Clearing it
+        // here too, keyed off the same assistantIsActive() check, is what
+        // actually unsticks it in that case.
+        if (!assistantIsActive()) interruptFiredRef.current = false;
+        // Same gap, UI side: the displayed state was pinned to "speaking" by
+        // derivedDisplayState() while this tail was playing, and nothing else
+        // is guaranteed to re-render once it stops — snap the display to
+        // whatever the bridge already told us (stateRef.current) now.
+        setState(derivedDisplayState());
+      }
     };
 
     const earconGain = ctx.createGain();
@@ -171,6 +192,20 @@ export function useVoiceSession(): VoiceSession {
 
     function assistantIsActive(): boolean {
       return stateRef.current === "speaking" || stateRef.current === "thinking" || isPlayingRef.current;
+    }
+
+    // stateRef is the single source of truth for "what did the bridge last
+    // say" — this derives what to actually render from it. The two can
+    // diverge because the bridge routinely reports "listening" (or the next
+    // turn's "thinking"/"speaking") before the client finishes draining
+    // already-buffered audio (see assistantIsActive() above and the
+    // interruptFiredRef bug this same gap caused). While that tail is still
+    // audibly playing, showing "speaking" is what's actually true from the
+    // user's perspective; once isPlayingRef goes false, the display catches
+    // up to whatever the bridge already told us.
+    function derivedDisplayState(): BridgeState {
+      if (isPlayingRef.current && stateRef.current !== "speaking") return "speaking";
+      return stateRef.current;
     }
 
     const triggerBargeIn = () => {
@@ -217,6 +252,14 @@ export function useVoiceSession(): VoiceSession {
       baseAssetPath: "/vad/",
       onnxWASMBasePath: "/vad/",
       minSpeechMs: VAD_MIN_SPEECH_MS,
+      // Library default is 0.3 (frame-processor.js). Lowered so a frame
+      // needs less confidence to count as speech at all, biasing toward
+      // catching barge-in attempts sooner/quieter — paired with
+      // noiseSuppression: false above, which means more raw signal
+      // (including echo/ambient noise) reaches this threshold unfiltered.
+      // If self-triggering on the assistant's own TTS leaking into the mic
+      // shows up in live testing, this is the first knob to revert.
+      positiveSpeechThreshold: 0.2,
       // Reuse the mic stream we already have and never actually release it
       // between pause/resume — this VAD instance's own lifecycle shouldn't
       // fight with the STT pipeline's need for a continuously-open stream.
@@ -237,6 +280,17 @@ export function useVoiceSession(): VoiceSession {
       },
       onFrameProcessed: (probs) => {
         lastSpeechProbRef.current = probs.isSpeech;
+        // TEMPORARY diagnostic — remove once the failed-barge-in prob data is
+        // captured. Floor at 0.05 to skip pure-silence frames but still show
+        // anything Silero registered at all, even well below
+        // positiveSpeechThreshold, so we can tell "never classified as
+        // speech" apart from "classified but too briefly/faintly."
+        if (probs.isSpeech > 0.05) {
+          console.log(
+            `[vad-debug] t=${performance.now().toFixed(1)}ms prob=${probs.isSpeech.toFixed(3)} ` +
+              `bridgeState=${stateRef.current} isPlaying=${isPlayingRef.current}`,
+          );
+        }
       },
       // vad-web's own default onSpeechStart/onSpeechEnd callbacks log
       // unconditionally ("VAD | debug > Detected speech start/end", no way
@@ -248,9 +302,30 @@ export function useVoiceSession(): VoiceSession {
       // detected` (an interrupt actually fired) or `[barge-in] VAD misfire`
       // (detected, but too short to count — see VAD_MIN_SPEECH_MS above).
       onSpeechStart: () => {},
-      onSpeechEnd: () => {},
+      // interruptFiredRef dedupes repeat interrupt() sends within one
+      // continuous utterance — its natural lifecycle is the user's own
+      // speech segment, not the assistant's state. Resetting it here (segment
+      // genuinely ended) instead of only via assistant-state transitions
+      // (see the "state" handler and playbackNode's "drained" handler below)
+      // fixes a real stuck-flag bug found via live testing: when a barge-in
+      // lands right as the bridge has already raced ahead to "listening"
+      // (see assistantIsActive()'s doc comment), the server's interrupt()
+      // no-ops without ever emitting a "state" message, and the local flush
+      // this fires already empties the playback queue before "drained" can
+      // ever fire for it either — so neither existing reset path is
+      // guaranteed to run, and the flag could stay stuck true across many
+      // subsequent turns, silently swallowing every barge-in attempt after
+      // the first. The fix doesn't need to know anything about the
+      // assistant's state at all: once this utterance is over, the next one
+      // deserves a clean attempt.
+      onSpeechEnd: () => {
+        interruptFiredRef.current = false;
+      },
       onSpeechRealStart: triggerBargeIn,
-      onVADMisfire: () => console.log("[barge-in] VAD misfire (too short to count as real speech)"),
+      onVADMisfire: () => {
+        console.log("[barge-in] VAD misfire (too short to count as real speech)");
+        interruptFiredRef.current = false;
+      },
     })
       .then((vad) => {
         micVadRef.current = vad;
@@ -269,10 +344,8 @@ export function useVoiceSession(): VoiceSession {
           case "state":
             stateRef.current = msg.state;
             ignoreIncomingAudioRef.current = false;
-            if (msg.state !== "speaking" && msg.state !== "thinking" && !isPlayingRef.current) {
-              interruptFiredRef.current = false;
-            }
-            setState(msg.state);
+            if (!assistantIsActive()) interruptFiredRef.current = false;
+            setState(derivedDisplayState());
             break;
           case "transcript":
             transcriptStateRef.current = applyTranscriptDelta(transcriptStateRef.current, msg.delta);
