@@ -14,12 +14,16 @@ export interface BridgeOptions {
   resumePhrases?: string[];
   /** Phrases in the utterance right after a pause that mean "abandon it". */
   cancelPhrases?: string[];
+  /** Phrases in the utterance right after a pause that mean "just wait" —
+   * per spec: "'Hold on' pauses", distinct from both resume and cancel. */
+  pausePhrases?: string[];
 }
 
 const DEFAULT_OPTIONS: Required<BridgeOptions> = {
   pauseThresholdMs: 400,
   resumePhrases: ["keep going", "continue", "go on", "go ahead"],
   cancelPhrases: ["cancel", "never mind", "nevermind", "stop", "forget it"],
+  pausePhrases: ["hold on", "hold up", "wait", "one sec", "one second", "give me a second"],
 };
 
 export interface BridgeDeps {
@@ -37,7 +41,7 @@ interface PendingResume {
 /**
  * The reusable core: orchestrates STT -> dialog -> TTS, owns the
  * listening/thinking/speaking/paused state machine, and implements
- * barge-in (interrupt()), resume, cancel, and endpointing. Every
+ * barge-in (interrupt()), resume/pause/cancel, and endpointing. Every
  * dependency is an interface, so swapping a provider or the dialog never
  * touches this file.
  */
@@ -52,6 +56,18 @@ export class Bridge {
   private currentTurn: Turn | null = null;
   private pendingResume: PendingResume | null = null;
   private pauseTimer: ReturnType<typeof setTimeout> | undefined;
+  // Set whenever interrupt() fires but there turns out to be nothing left
+  // to actually pause — see interrupt() and resolveInterrupt() for the two
+  // cases. This happens because generation/transport frequently outruns
+  // real-time playback (documented in CLAUDE.md's known gap): the bridge
+  // can finish a whole reply and return to `listening` while the client is
+  // still audibly playing buffered audio, so the user's interrupt arrives
+  // "too late" from the bridge's point of view even though, to the user,
+  // they genuinely just talked over the assistant. Without this flag, the
+  // very next utterance ("stop", "hold on") would fall through to
+  // processNewTurn() as if it were a real question, and the LLM would
+  // reply to being told to stop instead of silently complying.
+  private interruptedWithNothingToResume = false;
 
   constructor(deps: BridgeDeps) {
     this.stt = deps.stt;
@@ -74,9 +90,18 @@ export class Bridge {
 
   /** Called by VAD (or, in tests, directly) the instant the user starts talking. */
   interrupt(): void {
-    if (this.state !== "speaking" && this.state !== "thinking") return;
+    if (this.state !== "speaking" && this.state !== "thinking") {
+      // The bridge already considers the turn fully done (see the flag's
+      // doc comment) — nothing to abort, but the next utterance still
+      // deserves a chance to be treated as "about that", not a new question.
+      this.interruptedWithNothingToResume = true;
+      return;
+    }
     const turn = this.currentTurn;
-    if (!turn) return;
+    if (!turn) {
+      this.interruptedWithNothingToResume = true;
+      return;
+    }
 
     turn.aborted = true;
     this.currentTurn = null;
@@ -131,6 +156,21 @@ export class Bridge {
 
   private handleUserUtterance(text: string): void {
     if (this.state === "listening") {
+      const staleInterrupt = this.interruptedWithNothingToResume;
+      this.interruptedWithNothingToResume = false;
+      const normalized = text.trim().toLowerCase();
+      if (
+        staleInterrupt &&
+        (this.matches(normalized, this.options.pausePhrases) ||
+          this.matches(normalized, this.options.cancelPhrases))
+      ) {
+        // See interruptedWithNothingToResume's doc comment: the bridge had
+        // already fully finished the turn by the time this interrupt
+        // registered, so there's nothing to formally pause or cancel — but
+        // this utterance was clearly about the interruption itself, not a
+        // real question, so don't send it to the LLM either.
+        return;
+      }
       void this.processNewTurn(text);
     } else if (this.state === "paused") {
       this.resolvePause(text);
@@ -146,7 +186,8 @@ export class Bridge {
     this.currentTurn = turn;
     try {
       const stream = this.dialog.handle({ type: "utterance", text, t: Date.now() });
-      await Promise.all([this.pullDialog(stream, turn), this.consumeQueue(turn)]);
+      turn.consumeQueuePromise = this.consumeQueue(turn);
+      await Promise.all([this.pullDialog(stream, turn), turn.consumeQueuePromise]);
       if (this.currentTurn === turn) {
         this.currentTurn = null;
         if (!turn.aborted) this.setState("listening");
@@ -160,6 +201,15 @@ export class Bridge {
 
   private resolvePause(text: string): void {
     const normalized = text.trim().toLowerCase();
+
+    if (this.matches(normalized, this.options.pausePhrases)) {
+      // "Hold on" — stay paused, keep whatever's pending untouched, and
+      // don't call the dialog/LLM at all. This is a deliberate silent
+      // no-op: the user isn't asking anything yet, just asking for more
+      // time before they say resume, cancel, or a genuinely new question.
+      return;
+    }
+
     const pending = this.pendingResume;
     this.pendingResume = null;
 
@@ -178,7 +228,8 @@ export class Bridge {
     for (const s of sentences) turn.queue.push(s);
     turn.queue.close();
     try {
-      await this.consumeQueue(turn);
+      turn.consumeQueuePromise = this.consumeQueue(turn);
+      await turn.consumeQueuePromise;
       if (this.currentTurn === turn) {
         this.currentTurn = null;
         if (!turn.aborted) this.setState("listening");
@@ -225,10 +276,16 @@ export class Bridge {
 
   private async consumeQueue(turn: Turn): Promise<void> {
     for await (const sentence of turn.queue) {
-      if (turn.aborted) break;
-      turn.currentSentence = sentence;
+      if (turn.aborted) {
+        turn.collectedRemainder.push(sentence);
+        continue;
+      }
       await this.speakSentence(sentence, turn);
-      turn.currentSentence = null;
+      if (turn.aborted) {
+        // Cut off mid-way through this sentence — replay it from the start
+        // on resume rather than trying to splice playback back in mid-word.
+        turn.collectedRemainder.push(sentence);
+      }
     }
   }
 
@@ -254,8 +311,26 @@ export class Bridge {
         else if (msg.type === "earcon") this.output.onEarcon(msg.sound);
       }
 
+      // The dialog round trip above is effectively instant (StubDialog
+      // answers synchronously), but consumeQueue's loop is not — it can
+      // still be blocked on an already-in-flight TTS chunk read and will
+      // emit at least one more onAudioChunk before it notices turn.aborted
+      // and stops. Waiting here means "paused"/"listening" — and the
+      // client's cue that it's safe to stop treating incoming audio as
+      // stale — can never reach the client before that last chunk does.
+      try {
+        await turn.consumeQueuePromise;
+      } catch {
+        // A provider error during the aborted turn's tail: processNewTurn
+        // (or resumeTurn) is awaiting this same promise and already routes
+        // it through handleError (failed earcon, back to listening).
+        // Nothing further to resolve here.
+        return;
+      }
+
       if (behavior === "stop") {
         this.pendingResume = null;
+        this.interruptedWithNothingToResume = true;
         this.setState("listening");
         return;
       }
@@ -268,7 +343,13 @@ export class Bridge {
         this.pendingResume = { sentences: remainder };
         this.setState("paused");
       } else {
+        // Nothing left to hold onto — e.g. the interrupt landed right as
+        // the last sentence finished. Same "nothing to resume" situation
+        // as interrupt() finding no active turn at all (see that flag's
+        // doc comment): go straight to listening, but don't let the next
+        // utterance be mistaken for a fresh question if it's about this.
         this.pendingResume = null;
+        this.interruptedWithNothingToResume = true;
         this.setState("listening");
       }
     } catch (err) {

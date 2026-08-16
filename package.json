@@ -5,6 +5,13 @@
     "packages/*"
   ],
   "scripts": {
-    "test": "npm run test --workspace=packages/core"
+    "test": "npm run test --workspace=packages/core",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "dev:server": "npm run dev --workspace=packages/server",
+    "dev:web": "npm run dev --workspace=packages/web",
+    "dev": "concurrently -n server,web -c blue,green \"npm:dev:server\" \"npm:dev:web\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.0.1"
   }
 }

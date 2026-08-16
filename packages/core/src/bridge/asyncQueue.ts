@@ -30,11 +30,6 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
     }
   }
 
-  /** Non-blocking: whatever's buffered but not yet consumed. */
-  drainRemaining(): T[] {
-    return this.items.splice(0);
-  }
-
   private next(): Promise<IteratorResult<T>> {
     if (this.items.length > 0) {
       return Promise.resolve({ value: this.items.shift()!, done: false });

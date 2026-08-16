@@ -1,8 +1,8 @@
 # Voice Agent — take-home assessment
 
 Browser-based, hands-free voice assistant loop (STT -> LLM -> TTS, streamed both ways) with
-barge-in as the centerpiece. This is a 7-day take-home; see the full assignment text pasted
-into the chat history if you need the original spec verbatim — it isn't duplicated here.
+barge-in as the centerpiece. This is a 5-6 day take-home; see `docs/assignment-spec.md` for the
+full assignment text verbatim — it isn't duplicated here.
 
 Deadline mindset: this is a PoC, not production. Judgment calls are expected and are explicitly
 part of what's being evaluated — prefer a documented, defensible simplification over scope creep.
@@ -17,21 +17,31 @@ part of what's being evaluated — prefer a documented, defensible simplificatio
 - TTS: ElevenLabs (streaming synthesis, clean mid-stream cutoff)
 - Deploy target: Fly.io (handles long-lived WebSocket connections; free HTTPS)
 
-No provider API keys are configured yet. Real adapters have not been built.
+No provider API keys are configured yet (user has none as of this session). Real adapters are
+code-complete but untested against live providers — every adapter falls back to a fake
+automatically when its key is missing (see `packages/server/src/config.ts`), so the system always
+runs end-to-end even with zero keys configured.
 
 ## Repo layout
 
 ```
 voice-agent/
   packages/
-    core/     <- DONE (this session). The reusable loop: interfaces, dialog protocol,
-                 Bridge state machine, StubDialog, fakes, control-flow tests.
-    server/   <- NOT STARTED. WS host, real provider adapters, wires a real Bridge per connection.
-    web/      <- NOT STARTED. React client: mic capture, client-side VAD, playback, transcript UI,
-                 earcon audio assets.
+    core/     <- DONE. The reusable loop: interfaces, dialog protocol, Bridge state machine,
+                 StubDialog, fakes, control-flow tests.
+    server/   <- DONE (untested against live providers — no keys yet). WS host, real STT/LLM/TTS
+                 adapters, wires a real Bridge per connection.
+    web/      <- DONE (verified against fakes in a real browser). React client: mic capture,
+                 client-side VAD, playback, transcript UI, synthesized earcons.
 ```
 
-Only `packages/core` exists right now. Everything else is future work.
+All three packages exist and typecheck (`npm run typecheck` from repo root). Core's test suite
+passes (`npm test`). End-to-end verified locally through a real Chrome tab against the server's
+fake fallback pipeline: mic → WS → Bridge → transcript/state/earcons → TTS playback → back to
+listening, no console errors. Not yet verified: real providers (no keys), barge-in through an
+actual browser mic (fake STT in the no-keys fallback only emits one scripted turn per session, so
+manual barge-in testing needs either real keys or a longer scripted fake), mobile browsers,
+deployment.
 
 ## packages/core — what's built and how it fits together
 
@@ -74,11 +84,37 @@ Only `packages/core` exists right now. Everything else is future work.
     (fire-and-forget) to decide what the interruption means.
   - `resolveInterrupt`: asks the dialog for a `stop`/`pause`/`finish` decision. `stop` discards
     everything. `pause`/`finish` capture `turn.remainder()` (the cut-off sentence + anything still
-    queued) into `pendingResume` and go to `paused`.
-  - `resolvePause`: when the next utterance arrives while `paused`, matches it against a fixed
-    resume-phrase / cancel-phrase list (bridge-owned, not part of the wire protocol — see "known
-    gap" below for why this exists). Resume replays `pendingResume` without re-calling the LLM.
-    Fresh-turn discards it and calls `processNewTurn` normally.
+    queued) into `pendingResume` and go to `paused`. Critically, it first `await`s
+    `turn.consumeQueuePromise` before touching state or `remainder()` — found as a real bug via
+    manual testing with live providers (not caught by fakes, which are effectively instant): the
+    dialog round trip here is fast (StubDialog answers synchronously), but `consumeQueue`'s loop is
+    not — `speakSentence` can be blocked on an already-in-flight TTS chunk read and will emit at
+    least one more `onAudioChunk` before it notices `turn.aborted`. Without waiting,
+    `resolveInterrupt` would send `"paused"`/`"listening"` to the client *before* that trailing
+    chunk arrives, so the client (which uses that state message as its cue that no more stale audio
+    is coming) plays it right after — audibly, the assistant keeps talking for a beat after the UI
+    already shows "listening". `consumeQueue` now records `turn.collectedRemainder` itself as it
+    notices the abort (cut-off sentence + anything still queued), rather than `remainder()` racily
+    reading `currentSentence`/queue state after the fact — that field is gone, replaced by
+    `Turn.collectedRemainder`.
+  - `resolvePause`: when the next utterance arrives while `paused`, matches it against three
+    bridge-owned phrase lists (not part of the wire protocol — see "known gap" below for why this
+    exists), per spec's "'Keep going' resumes... 'Hold on' pauses... The user can abandon a reply
+    entirely": `pausePhrases` ("hold on", "wait", ...) is checked first and is a silent no-op —
+    stays `paused`, doesn't touch `pendingResume`, never reaches the dialog/LLM. `resumePhrases`
+    replays `pendingResume` without re-calling the LLM. `cancelPhrases` discards it and returns to
+    `listening`. Anything else falls through to a fresh turn via `processNewTurn`.
+  - `interruptedWithNothingToResume`: a real bug found via manual testing with live providers (not
+    caught by the fake-based tests, since fakes are effectively instant). Generation/transport
+    routinely outruns real-time playback (see "Known gap" below), so the bridge can finish an
+    entire reply and return to `listening` *before* a client interrupt — sent because the client is
+    still audibly playing buffered audio — actually arrives. `interrupt()` then no-ops (nothing to
+    abort) and sets this flag instead of just silently doing nothing; `resolveInterrupt` sets it too
+    when `turn.remainder()` comes back empty. `handleUserUtterance`'s `listening` branch checks it:
+    if the very next utterance matches a pause/cancel phrase, it's swallowed instead of falling
+    through to `processNewTurn` — otherwise saying "stop" right as a reply finishes got answered
+    conversationally ("I am stopping") instead of silently complying, since from the bridge's state
+    machine there was no live turn left to formally cancel.
   - Sentence-chunked TTS pipelining: `pullDialog` and `consumeQueue` run concurrently
     (`Promise.all`) via a small `AsyncQueue`, so TTS for sentence 1 can be playing while the LLM is
     still generating sentence 2+. This is how "TTS streams as the LLM streams" is satisfied given
@@ -87,14 +123,90 @@ Only `packages/core` exists right now. Everything else is future work.
     `listening`. Never hangs.
 - `src/fakes/{fakeStt,fakeLlm,fakeTts}.ts` — scripted, support delays and mid-stream error
   injection. Used by all tests; will also be the "swap demonstration" (real TTS vs. fake TTS) later.
-- `test/*.test.ts` — 8 tests, all passing, all against fakes only. Covers: both-way streaming,
-  immediate barge-in cutoff, resume, fresh-turn, endpointing through a mid-utterance pause,
-  sustained silence, simultaneous-start race, provider-hiccup -> failed earcon.
+- `test/*.test.ts` — 11 tests, all passing, all against fakes only. Covers: both-way streaming,
+  immediate barge-in cutoff, "paused" not reported until the audio loop actually stops emitting
+  (regression test for the `consumeQueuePromise` race above), resume, "hold on" staying paused
+  without touching the LLM, a stale interrupt (turn already finished) swallowing "stop" instead of
+  answering it, fresh-turn, endpointing through a mid-utterance pause, sustained silence,
+  simultaneous-start race, provider-hiccup -> failed earcon.
 
 Run tests: `npm test` (from repo root or `packages/core`). Typecheck: `npm run typecheck` (from
 `packages/core`).
 
-## Known gap (identified, not yet fixed — explicitly deferred, see chat history for full discussion)
+## packages/server — WS host + real adapters
+
+- `src/wireProtocol.ts` — the client↔server WS contract, separate from and layered on top of the
+  fixed dialog protocol: binary frames are raw PCM16 audio (mic up, TTS down, no envelope — audio
+  is the hot path), JSON text frames carry everything else (`state`, `transcript`, `earcon`,
+  `error` down; `interrupt` up). `ws` tags frames with `isBinary` so the two never need disambiguating
+  by content.
+- `src/wsBridgeOutput.ts` — implements core's `BridgeOutput` by forwarding each callback to one
+  WS connection as the wire protocol above.
+- `src/audioStreamFromWs.ts` — the inverse: adapts incoming binary WS frames into the `AudioStream`
+  (`AsyncIterable<AudioChunk>`) the core `STT` interface expects.
+- `src/config.ts` — `createPipeline()` picks a real adapter when its API key env var is set,
+  otherwise falls back to the matching core fake and logs a warning. This is *the* mechanism behind
+  the "pluggable swap" success criterion — every call site only ever depends on the `STT`/`LLM`/`TTS`
+  interfaces from `@voice-agent/core`, so swapping is a config change, not a code change.
+- `src/adapters/{deepgramStt,claudeLlm,elevenLabsTts}.ts` — real provider adapters. Written and
+  typechecked, **not yet run against live providers** (no keys yet):
+  - `deepgramStt.ts`: bridges Deepgram's event-emitter `listen.live()` client into the pull-based
+    `AsyncIterable` the `STT` interface expects via a small manual queue (same pattern as
+    `audioStreamFromWs.ts`). `nova-2`, `interim_results: true`, `endpointing: 300`.
+  - `claudeLlm.ts`: `claude-haiku-4-5-20251001` via `messages.stream()`. System prompt is a
+    constructor param (see the `Message` type note in `packages/core`), not part of the message
+    array.
+  - `elevenLabsTts.ts`: REST streaming endpoint with `output_format=pcm_16000` — ElevenLabs sends
+    raw PCM16 directly, so no decode/resample step exists anywhere in the pipeline. Uses
+    `eleven_flash_v2_5` for lowest first-byte latency.
+- `src/index.ts` — the WS host itself: one `Bridge` + `StubDialog` + real-or-fake pipeline per
+  connection. `bridge.start()` is fire-and-forgot (`void`) so the `message` listener stays live to
+  route `{type:"interrupt"}` frames to `bridge.interrupt()` while a reply is in flight.
+- `src/constants.ts` — `SAMPLE_RATE = 16000`, shared (by duplication, not import — see web's
+  `audio/constants.ts`) across every hop of the pipeline so nothing needs to resample except the
+  browser's mic capture worklet.
+- `.env.example` — all three keys optional; anything unset falls back to a fake.
+
+## packages/web — React client
+
+- Mic capture: `public/worklets/mic-processor.js`, a standalone `AudioWorkletProcessor` (loaded via
+  `addModule`, not bundled — worklets run in a separate global scope) that downsamples the
+  browser's native-rate mic input to 16kHz PCM16 via linear interpolation and posts ~20ms chunks to
+  the main thread as transferable `ArrayBuffer`s.
+- Playback: `public/worklets/playback-processor.js` — a ring-buffer player. The main thread posts
+  decoded Float32 chunks (`{type:"push"}`); a `{type:"flush"}` message clears the queue
+  synchronously, so the very next render quantum (≤~2.7ms) goes silent. **This is what actually
+  delivers the barge-in "no audio tail" guarantee** — everything upstream only needs to stop
+  *sending* audio, not stop it in time.
+- `src/useVoiceSession.ts` — the one hook that owns the whole audio graph, WS connection, and
+  client-side VAD (a coarse RMS-energy gate over ~150ms of sustained loud mic input, gated to only
+  fire while local state is `speaking`/`thinking`). On VAD onset it does two things, in this order
+  and for a specific reason: (1) flush the playback worklet **locally, immediately** — this is the
+  latency-critical path and doesn't wait on the network; (2) send `{type:"interrupt"}` to the server
+  so the bridge's actual state machine (pause/resume/stop decision) catches up asynchronously. The
+  round trip would be too slow to gate audible playback on.
+- `src/transcript.ts` — pure reducer for incremental transcript deltas. User deltas are STT interim
+  results (each one replaces the prior partial with the full utterance-so-far); assistant deltas
+  are LLM fragments that concatenate while `final: false`, then get replaced by the complete
+  sentence text on `final: true` (see `Bridge.speakSentence`) — which is why the transcript renders
+  one line per TTS-synthesized sentence, not one line per whole reply.
+- `src/audio/earcons.ts` — all four earcons (`listening`/`accepted`/`ready`/`failed`) are
+  synthesized with Web Audio oscillators on the fly, not shipped as audio files (explicit choice —
+  see chat history). Routed through their own `GainNode` straight to the destination, entirely
+  separate from the playback worklet node, so they layer additively and can never clobber or be
+  clobbered by in-flight speech.
+- `src/ws/protocol.ts` — mirrors `packages/server/src/wireProtocol.ts` by duplication (the server
+  package isn't browser-safe to import — pulls in `ws`/`node:http`). Only the two small
+  `ClientMessage`/`ServerMessage` unions are duplicated; `BridgeState`/`EarconSound`/
+  `TranscriptDelta` come from `@voice-agent/core` as `import type` (erased at build time).
+- No reconnect logic, no multi-session support — one WS connection per page session, matches PoC
+  scope.
+- Verified in a real Chrome tab against the server's fake fallback (see repo-layout section above).
+  Not yet verified: real providers, mobile browsers, barge-in via actual mic input (blocked on
+  either real keys or a longer scripted fallback — the current no-keys `FakeStt` fallback in
+  `config.ts` is single-turn).
+
+## Known gap (identified, not yet fixed — deprioritized, see chat history)
 
 **Resume can truncate the reply.** `pullDialog` aborts on interrupt exactly like `consumeQueue`
 does, which means any part of the LLM's reply not yet *streamed back to the bridge* at the moment
@@ -111,20 +223,23 @@ Two fixes discussed, not yet decided/built:
    `pause` just becomes "discard the buffered remainder" vs. "keep it." Leaning toward this one for
    a PoC — less code, removes a three-way branch that isn't pulling its weight.
 
-Pick this up next session if not already resolved.
+User explicitly deprioritized this to get end-to-end working first (this session). Revisit once
+the core loop is deployed and demoed — still leaning toward option 2 (simplify) if picked back up.
 
 ## Next steps (in rough order)
 
-1. Decide + implement the resume-truncation fix above.
-2. `packages/server`: real STT/LLM/TTS adapters (Deepgram/Claude/ElevenLabs) implementing the core
-   interfaces, WS host wiring a real `Bridge` + real `BridgeOutput` per connection.
-3. `packages/web`: React client — mic capture (AudioWorklet, PCM16 resample), client-side VAD
-   calling `bridge.interrupt()` over the WS, streaming playback with hard-stop capability, running
-   transcript UI, earcon audio assets (<500ms each: listening/accepted/ready/failed).
-4. Deploy to Fly.io, confirm mobile browser mic permissions work over HTTPS.
-5. Record the two-part demo (working system, then architectural walkthrough) per the assignment.
-6. README: architecture, provider config/keys, latency targets and measurements, how to run tests,
-   the design decisions already made (see git history / this file), Codespaces support.
+1. Get real provider keys into `packages/server/.env`, smoke-test each adapter individually
+   (Deepgram, Claude, ElevenLabs), then the full real pipeline end to end.
+2. Verify barge-in latency and correctness through an actual browser mic against real providers
+   (the no-keys fake fallback can't exercise this — see packages/web section above).
+3. Test in a mobile browser over HTTPS (mic permission flow specifically).
+4. Decide + implement the resume-truncation fix (see "Known gap") — or explicitly decide to ship
+   without it and document why.
+5. Deploy to Fly.io, confirm HTTPS + mic permissions work there too.
+6. Record the two-part demo (working system, then architectural walkthrough) per the assignment.
+7. Root `README.md`: architecture, provider config/keys, measured latency vs. stated targets, how
+   to run tests, Codespaces support. (A first pass may already exist by the time you read this —
+   check before rewriting.)
 
 ## Working style notes for this project
 

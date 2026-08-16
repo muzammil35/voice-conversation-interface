@@ -5,17 +5,26 @@ import { AsyncQueue } from "./asyncQueue";
  * every loop touching this turn checks before doing more work; setting it
  * is what makes interrupt() take effect on the next chunk instead of
  * waiting for the current sentence to finish.
+ *
+ * `collectedRemainder` is populated by consumeQueue itself as it notices
+ * the abort (the cut-off sentence, replayed from its start on resume, plus
+ * anything still queued behind it) rather than read from live mutable
+ * state after the fact — see Bridge.consumeQueue. `consumeQueuePromise` is
+ * the handle Bridge.resolveInterrupt awaits before doing anything with the
+ * turn: consumeQueue's loop is what actually stops calling onAudioChunk,
+ * and it does so on its own schedule (bounded by whatever TTS chunk read
+ * it's currently blocked on), independent of and slower than the
+ * dialog round trip resolveInterrupt otherwise races ahead on. Without
+ * that synchronization, "paused"/"listening" can reach the client before
+ * the last already-in-flight audio chunk does.
  */
 export class Turn {
   aborted = false;
-  currentSentence: string | null = null;
   readonly queue = new AsyncQueue<string>();
+  readonly collectedRemainder: string[] = [];
+  consumeQueuePromise: Promise<void> = Promise.resolve();
 
-  /** Unspoken remainder at the moment of interruption: the sentence that
-   * was cut off (replayed from its start on resume) plus anything still
-   * queued behind it. */
   remainder(): string[] {
-    const queued = this.queue.drainRemaining();
-    return this.currentSentence ? [this.currentSentence, ...queued] : queued;
+    return this.collectedRemainder;
   }
 }

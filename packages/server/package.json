@@ -1,0 +1,25 @@
+{
+  "name": "@voice-agent/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@voice-agent/core": "0.1.0",
+    "@anthropic-ai/sdk": "^0.65.0",
+    "@deepgram/sdk": "^3.11.2",
+    "dotenv": "^16.4.5",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "@types/ws": "^8.5.12",
+    "tsx": "^4.23.12",
+    "typescript": "^5.5.4"
+  }
+}
