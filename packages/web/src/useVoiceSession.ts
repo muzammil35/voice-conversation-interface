@@ -46,12 +46,25 @@ function defaultWsUrl(): string {
 // *also* genuinely speech (the assistant's own voice), and a speech
 // classifier can't tell "the user is talking" from "the room's speakers are
 // audible in the mic" by content alone — that needs an actual reference-
-// signal-aware double-talk detector, out of scope here. So the same
-// defensive pattern as the old RMS version is kept in a new form: a
-// stricter confidence bar applies only while assistant audio is actually
-// playing (see VAD_PLAYBACK_STRICT_PROB below) rather than trusting Silero's
-// own threshold blindly in the one window where its "is this speech"
-// classification and "is this barge-in" question diverge.
+// signal-aware double-talk detector, out of scope here.
+//
+// An earlier version of this file added an extra confidence bar
+// specifically while assistant audio was playing, on the theory that echo
+// leakage would read as lower-confidence than a live, close-mic'd voice.
+// Live testing didn't bear that out: three rounds of live testing each
+// found genuine, Silero-confirmed "stop" attempts (real enough to satisfy
+// onSpeechRealStart's own minSpeechMs bar) landing at confidences as low as
+// 0.40 — well below even a loosened 0.5 gate — while zero self-triggering
+// incidents were observed on the assistant's own voice under Silero (unlike
+// under the old RMS gate, which this replaced specifically because of that
+// problem). Given no measured evidence the extra gate was still catching
+// real echo, and clear evidence it was rejecting real barge-in, it's
+// removed rather than re-tuned again blind — this is a known, accepted gap
+// (self-echo could in principle still self-trigger; it just hasn't been
+// observed to), not a solved problem. Revisit if self-triggering actually
+// resurfaces, ideally with a real reference-signal-aware fix rather than
+// another guessed threshold.
+//
 // onSpeechRealStart only fires once this many *cumulative* speech-classified
 // frames (32ms each) have been seen — a short "stop!"/"wait" barge-in
 // attempt that doesn't accumulate enough of them before going quiet gets
@@ -62,19 +75,6 @@ function defaultWsUrl(): string {
 // (see frame-processor.js's speechFrameCount logic — one bad frame can't
 // satisfy this on its own).
 const VAD_MIN_SPEECH_MS = 100;
-// Required confidence while TTS audio is audibly playing, on top of Silero
-// already having confirmed real sustained speech (onSpeechRealStart only
-// fires after minSpeechMs — see above). 0.8 was too strict in practice: it
-// silently rejected genuine "stop" barge-in attempts whose confirmed speech
-// frames were confident enough to pass minSpeechMs but not quite 0.8 at the
-// specific frame onSpeechRealStart fired on — indistinguishable in the old
-// logs from a real misfire (see the log line at the rejection site now).
-// 0.5 is a starting point, not a measured value — retune from what the
-// `[barge-in] Real speech confirmed but rejected...` log reports in
-// practice: raise it back up if the assistant's own voice starts
-// self-triggering again, lower it further if real attempts still get
-// rejected.
-const VAD_PLAYBACK_STRICT_PROB = 0.5;
 
 export interface VoiceSession {
   connected: boolean;
@@ -175,23 +175,9 @@ export function useVoiceSession(): VoiceSession {
 
     const triggerBargeIn = () => {
       if (!assistantIsActive() || interruptFiredRef.current) return;
-      // Silero already classifies this as confident, sustained speech (see
-      // VAD_MIN_SPEECH_MS/onSpeechRealStart below), so this is only an
-      // *extra* bar — see the file-level comment on VAD_PLAYBACK_STRICT_PROB
-      // for why echo leakage during actual playback needs one at all. Logged
-      // distinctly from onVADMisfire below: a rejection here means Silero
-      // *did* confirm real, sustained speech (onSpeechRealStart only fires
-      // after that), it just wasn't confident enough at this exact frame to
-      // clear the extra playback-only bar — a silent no-op here was
-      // indistinguishable from a genuine misfire and cost real barge-in
-      // attempts (e.g. "stop") with no way to tell which one had happened.
-      if (isPlayingRef.current && lastSpeechProbRef.current < VAD_PLAYBACK_STRICT_PROB) {
-        console.log(
-          `[barge-in] Real speech confirmed but rejected by playback-strict gate: ` +
-            `prob=${lastSpeechProbRef.current.toFixed(2)} < ${VAD_PLAYBACK_STRICT_PROB}`,
-        );
-        return;
-      }
+      // Trusting Silero's own onSpeechRealStart directly here — see the
+      // file-level comment above VAD_MIN_SPEECH_MS for why the extra
+      // playback-only confidence gate this used to have was removed.
       console.log(
         `[barge-in] VAD onset detected t=${performance.now().toFixed(1)}ms prob=${lastSpeechProbRef.current.toFixed(2)} ` +
           `bridgeState=${stateRef.current} isPlaying=${isPlayingRef.current}`,
