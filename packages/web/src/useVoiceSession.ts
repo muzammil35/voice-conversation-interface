@@ -1,5 +1,14 @@
 import { useCallback, useRef, useState } from "react";
 import { MicVAD } from "@ricky0123/vad-web";
+// Vite's dev server refuses to serve .mjs/.js files placed under public/ via
+// dynamic import() (only plain fetch()-style requests, like the .wasm binary
+// and the AudioWorklet's addModule() below, are allowed from there) — so
+// unlike the ONNX model and worklet bundle, these two load through Vite's
+// own `?url` asset resolution instead of public/vad/, and get passed to
+// onnxruntime-web explicitly (see ortConfig below) rather than relying on
+// its default same-directory-as-the-wasm-binary lookup.
+import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.wasm?url";
+import ortWasmMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.mjs?url";
 import type { BridgeState } from "@voice-agent/core";
 import { SAMPLE_RATE } from "./audio/constants";
 import { playEarcon } from "./audio/earcons";
@@ -201,6 +210,11 @@ export function useVoiceSession(): VoiceSession {
         // up for the WASM binary itself (see vite.config.ts) — single
         // thread is plenty for a model this small.
         ort.env.wasm.numThreads = 1;
+        // Overrides the onnxWASMBasePath default above (a plain "/vad/"
+        // prefix onnxruntime-web can't use for the .mjs loader — see the
+        // import comment at the top of this file) with explicit resolved
+        // URLs for both files it actually needs.
+        ort.env.wasm.wasmPaths = { wasm: ortWasmUrl, mjs: ortWasmMjsUrl };
       },
       onFrameProcessed: (probs) => {
         lastSpeechProbRef.current = probs.isSpeech;
