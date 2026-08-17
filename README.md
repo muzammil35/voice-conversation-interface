@@ -68,6 +68,65 @@ sustained-onset window (tuned to avoid false triggers on coughs/clicks) plus a f
 buffering. *(Not yet measured against real providers — no keys configured yet. Update this section
 with actual numbers once measured.)*
 
+## Endpointing and turn-taking
+
+Two separate mechanisms are involved, at two different layers, and it matters which one you're
+tuning:
+
+1. **`Bridge`'s own turn-taking logic (`packages/core`) never depends on timing at all.** It treats
+   `final: true` from the `STT` interface as the sole signal that a turn is complete — a gap between
+   two non-final partials, no matter how long, only arms an internal `pauseThresholdMs` (400ms
+   default) timer that fires an informational `pause_detected` event to the `Dialog`; it never ends
+   the turn or triggers a response on its own. This is what actually satisfies "does not cut in
+   during a brief mid-sentence pause," and it's provider-independent — verified with a scripted
+   `FakeStt` in `test/bridge.endpointing.test.ts`: partial → 250ms gap (longer than the test's
+   100ms `pauseThresholdMs`) → more (still non-final) speech → the true final. Asserted: the LLM is
+   called exactly once, only after the real final, never on the fragment before the gap.
+2. **The real Deepgram adapter (`packages/server/src/adapters/deepgramStt.ts`) is what decides
+   *when* `final: true` actually fires**, via its own `endpointing` parameter — silence (ms) before
+   Deepgram genuinely considers the user done. **Real bug, found and fixed via live testing**:
+   Deepgram's live API returns two different completion flags per transcript event — `is_final`
+   ("this segment of transcript has stabilized," which fires repeatedly *while the user keeps
+   talking*, unrelated to pauses) and `speech_final` (true only when `endpointing`'s silence
+   threshold was actually met). The adapter originally read `is_final` as "turn complete," which is
+   why raising `endpointing` from 300ms to 1000ms to 2000ms did nothing for real mid-thought pauses
+   getting cut off and answered as two separate turns ("...I meant to say that— they were legs, not
+   arms" split into two replies) — that setting was never gating the field being read. Fixed by
+   accumulating each `is_final` segment's text internally and only emitting `final: true` to the
+   Bridge on `speech_final`, per Deepgram's own guidance ("do not use `speech_final` alone to
+   capture full transcripts... concatenate `is_final` segments until `speech_final`"). With that
+   fixed, `endpointing`'s value is the actual stated window: **the assistant begins responding
+   within ~1.2s of you genuinely stopping, and tolerates pauses shorter than that without cutting
+   in.** 1200ms was chosen as comfortably past a normal mid-thought hesitation beat (natural
+   "let me think" pauses typically run 800ms-1.5s — notably longer than a plain inter-turn gap,
+   ~200-600ms, which is a different, much shorter thing) while keeping a quick "yes"/"no" feeling
+   close to immediate rather than stalled; going much past ~1500ms buys pause tolerance this app
+   mostly doesn't need at direct cost to every ordinary reply's latency.
+3. **`speech_final` alone isn't fully reliable, so it's paired with a second, independent signal.**
+   Also found via live testing: even after the fix above, the agent sometimes stayed stuck in
+   "listening" indefinitely after the user had genuinely stopped. Deepgram's docs document why:
+   background noise (a fan, room tone) can read as speech-adjacent to Deepgram's VAD and block the
+   silence timer `endpointing` needs from ever completing, and `smart_format` (enabled here) can
+   itself delay the final flag while formatting things like phone numbers. Deepgram's own
+   recommendation is `utterance_end_ms` + the `UtteranceEnd` event as a fallback — it works off
+   word-timing gaps instead of raw audio silence and explicitly ignores non-speech noise, so it's a
+   genuinely different failure mode, not a duplicate vote on the same threshold. Both signals funnel
+   through one shared flush; whichever arrives first for a given utterance boundary wins.
+   **Real bug from this fix, also found live**: `utterance_end_ms` **must** be set strictly greater
+   than `endpointing` — confirmed via Deepgram's own docs/community answers, not just a tuning
+   preference — so `speech_final` fires first in the normal case and `UtteranceEnd` only acts as a
+   fallback for when it doesn't. This was briefly backwards (`endpointing` raised for pause
+   tolerance, `utterance_end_ms` left at a smaller hardcoded value), which meant `UtteranceEnd`
+   fired *first* on every longer pause regardless of how high `endpointing` was raised. Fixed by
+   deriving `utterance_end_ms` from `endpointing` (currently `endpointing + 1000` — enough margin
+   that `speech_final` reliably wins the race in the normal case; it's a failure-mode backstop, not
+   meant to usually be the deciding signal, so no need to pad it further) instead of two independent
+   literals, so tuning one can't silently break the invariant again.
+
+Segments finalizing quickly for a responsive live transcript, and turn-dispatch waiting for a real
+pause, are already decoupled as a result of the `is_final`/`speech_final` fix above — `is_final`
+segments update the live transcript without ending the turn; only `speech_final`/`UtteranceEnd` do.
+
 ## Setup
 
 ### Prerequisites
@@ -92,6 +151,30 @@ cp packages/server/.env.example packages/server/.env
 #   ELEVENLABS_API_KEY=
 #   ELEVENLABS_VOICE_ID=   (optional, defaults to a premade voice)
 ```
+
+### Swapping a provider (pluggable pipeline demo)
+
+Every pipeline stage is picked in `packages/server/src/config.ts` from an explicit `*_PROVIDER` env
+var, falling back to auto-detecting from API-key presence when it's unset (see the comment in
+`.env.example`). No call site downstream ever depends on which adapter class got picked — every
+consumer talks only to the `STT`/`LLM`/`TTS` interfaces — so this is a config change, not a code
+change. To demonstrate the swap concretely (spec requirement: runnable once with a real provider,
+once with the silent fake), with a real `ELEVENLABS_API_KEY` already set in `.env`:
+
+```bash
+# Real ElevenLabs TTS (auto-detected from the key, or explicit):
+TTS_PROVIDER=elevenlabs npm run dev:server
+
+# Same key still in .env, but forced to the silent fake instead — no code change,
+# just this one env var, and everything else in the pipeline is untouched:
+TTS_PROVIDER=fake npm run dev:server
+```
+
+Works the same way for `STT_PROVIDER` (`deepgram` | `fake`) and `LLM_PROVIDER` (`claude` | `fake`).
+A shell-set env var takes precedence over whatever's in `.env` (dotenv's default: it fills in unset
+variables, it doesn't override ones already present), so the examples above don't require editing
+the file at all — useful for a quick demo or for pinning a component to its fake without touching
+real keys for the others.
 
 ### Run locally
 

@@ -144,15 +144,79 @@ Run tests: `npm test` (from repo root or `packages/core`). Typecheck: `npm run t
   WS connection as the wire protocol above.
 - `src/audioStreamFromWs.ts` — the inverse: adapts incoming binary WS frames into the `AudioStream`
   (`AsyncIterable<AudioChunk>`) the core `STT` interface expects.
-- `src/config.ts` — `createPipeline()` picks a real adapter when its API key env var is set,
-  otherwise falls back to the matching core fake and logs a warning. This is *the* mechanism behind
-  the "pluggable swap" success criterion — every call site only ever depends on the `STT`/`LLM`/`TTS`
-  interfaces from `@voice-agent/core`, so swapping is a config change, not a code change.
-- `src/adapters/{deepgramStt,claudeLlm,elevenLabsTts}.ts` — real provider adapters. Written and
-  typechecked, **not yet run against live providers** (no keys yet):
+- `src/config.ts` — `createPipeline()` picks each stage's adapter from an explicit `STT_PROVIDER` /
+  `LLM_PROVIDER` / `TTS_PROVIDER` env var (e.g. `TTS_PROVIDER=elevenlabs`), falling back to
+  auto-detecting from API-key presence when that var is unset, and to the matching core fake (with
+  a logged warning) when neither is set — so you can force the fake on even with a key configured,
+  e.g. for a demo. This is *the* mechanism behind the "pluggable swap" success criterion — every
+  call site (`index.ts` and everything downstream) only ever depends on the `STT`/`LLM`/`TTS`
+  interfaces from `@voice-agent/core`, never on which adapter class `config.ts` picked, so swapping
+  is a config change, not a code change. Adding a *second* real adapter for a stage (not done yet —
+  only one real adapter exists per interface) would still need a new adapter class and a new arm in
+  the matching `resolve*()` switch, but the loop and every other call site stay untouched either
+  way.
+- `src/adapters/{deepgramStt,claudeLlm,elevenLabsTts}.ts` — real provider adapters. Keys are now
+  configured; Deepgram in particular has been live-tested and fixed (see below).
   - `deepgramStt.ts`: bridges Deepgram's event-emitter `listen.live()` client into the pull-based
     `AsyncIterable` the `STT` interface expects via a small manual queue (same pattern as
-    `audioStreamFromWs.ts`). `nova-2`, `interim_results: true`, `endpointing: 300`.
+    `audioStreamFromWs.ts`). `nova-2`, `interim_results: true`, `endpointing: endpointingMs` (live-
+    tuned local const, currently 3000), `utterance_end_ms: endpointingMs + 2000` (derived, not an
+    independent literal — see below for why that matters).
+    - **Real bug, found via live testing, chased through two wrong turns before landing on the
+      actual cause**: the assistant kept treating an ordinary mid-thought pause as end-of-turn and
+      responding mid-utterance ("...I meant to say that— they were legs, not arms" arrived as two
+      separate turns, two separate LLM replies). First fix attempt: raise `endpointing` (300ms →
+      1000ms → 2000ms) — no effect at any value. Root cause: Deepgram's live API returns two
+      different completion flags per transcript event, and this adapter was reading the wrong one.
+      `is_final` means "this segment of transcript has stabilized" — it fires repeatedly *while the
+      user keeps talking*, on ordinary segment boundaries, with no relation to pauses. `speech_final`
+      is the field `endpointing` actually controls, true only once that much silence was genuinely
+      detected. The adapter was forwarding `is_final` as the `STT` interface's `final` flag — the
+      one `Bridge.runSttLoop` treats as turn-complete — which is why tuning `endpointing` did
+      nothing: that setting was never gating the field being read. Deepgram's own docs are explicit
+      about this exact trap: "Do not use `speech_final: true` alone to capture full transcripts.
+      Long utterances may have multiple `is_final: true` responses before `speech_final: true` is
+      returned" — i.e. you're expected to accumulate `is_final` segments yourself and only treat
+      `speech_final` as the true utterance boundary. Fixed by accumulating each `is_final` segment's
+      text in a local `accumulated` variable (reset on `speech_final`), forwarding the running
+      accumulated text as `final: false` on every interim/`is_final` event (so the live transcript
+      stays responsive and cumulative — `transcript.ts`'s user-delta handling replaces rather than
+      appends, so this must already be the full utterance-so-far, not a per-segment fragment), and
+      only emitting `final: true` — with the full accumulated text — on `speech_final`. This also
+      means `endpointing`'s value now actually does what it was always intended to (the earlier
+      300→1000→2000ms tuning history was chasing a bug that setting couldn't have fixed at any
+      value); `endpointing` has since been tuned back down live (currently 300) now that it's a
+      real knob again.
+    - **Second real bug, found via live testing right after the fix above**: even with
+      `speech_final` correctly wired up, the agent sometimes stayed stuck in `listening`
+      indefinitely after the user had genuinely stopped talking. Deepgram's own docs document two
+      failure modes for `speech_final` alone: background noise (a fan, room tone) can read as
+      speech-adjacent to Deepgram's VAD, blocking the silence timer `endpointing` needs from ever
+      completing; and `smart_format` (enabled here) can itself delay the final flag while waiting
+      for more audio to format things like phone numbers. Deepgram's recommended mitigation is to
+      pair `endpointing`/`speech_final` with a second, independently-computed signal:
+      `utterance_end_ms` and its `UtteranceEnd` event, which works off word-timing gaps instead of
+      raw audio silence and explicitly ignores non-speech noise — a genuinely different failure
+      mode, not a duplicate of the same one. Added `utterance_end_ms: 1000` and a
+      `LiveTranscriptionEvents.UtteranceEnd` handler; both it and the `Transcript` handler's
+      `speech_final` branch now funnel through one shared `flushTurn()` (the second signal to fire
+      for a given boundary is a safe no-op, since flushing the first already reset the accumulator).
+      `UtteranceEnd` carries no transcript of its own (just a word-timing marker), so it flushes
+      whatever `is_final` segments were already accumulated rather than supplying new text.
+    - **Third real bug, found via live testing right after the fix above**: the assistant kept
+      cutting in around ~2s regardless of how high `endpointing` was raised (300ms → 3000ms tried).
+      Root cause: `utterance_end_ms` was hardcoded at `1000` independently of `endpointing`, and
+      Deepgram requires `utterance_end_ms` to be **strictly greater than** `endpointing` for the two
+      to behave as intended (`speech_final` first in the normal case, `UtteranceEnd` only as a
+      fallback when it fails) — confirmed via Deepgram's own docs/community discussions, not just a
+      tuning preference. With `endpointing` raised past `utterance_end_ms`, `UtteranceEnd` started
+      firing *first* on every pause longer than 1-2s, silently capping the effective pause tolerance
+      at whatever `utterance_end_ms` was set to — no matter how generous `endpointing` looked in the
+      config. This directly contradicts the doc comment written for the second bug's fix above
+      ("deliberately not tied to `endpointing`'s") — that framing was wrong; the two values must
+      move together. Fixed by hoisting `endpointing` into a local `endpointingMs` const and deriving
+      `utterance_end_ms: endpointingMs + 2000` from it, so the invariant can't silently break again
+      just from tuning `endpointing` in isolation, which is exactly what happened here.
   - `claudeLlm.ts`: `claude-haiku-4-5-20251001` via `messages.stream()`. System prompt is a
     constructor param (see the `Message` type note in `packages/core`), not part of the message
     array.
@@ -220,11 +284,80 @@ Run tests: `npm test` (from repo root or `packages/core`). Typecheck: `npm run t
     (Silero's own `speechRealStartFired` flag already prevents `onSpeechRealStart` from firing twice
     within one segment regardless of this flag's value, so an early reset from them can't cause a
     double `interrupt()` send).
+  - **Sibling bug, same root cause, different piece of state, found via manual testing**: the
+    *displayed* `state` (what `StateIndicator` renders) could get stuck on `"speaking"` forever after
+    a successful barge-in, even though audio had genuinely stopped. `derivedDisplayState()` pins the
+    display to `"speaking"` while `isPlayingRef.current` is true, by design (see its doc comment) —
+    but the only two places that ever re-evaluate it were the playback worklet's `"drained"` message
+    and an incoming `"state"` WS message, and `triggerBargeIn` itself flips `isPlayingRef.current` to
+    `false` without calling either. Normally harmless, since one of those two arrives shortly after.
+    But `"drained"` structurally cannot fire after a flush (the queue is cleared synchronously,
+    before the next `process()` callback would notice it ran dry — this is the same fact that made
+    `"drained"` unable to reset `interruptFiredRef` above), and the server's `"state"` message isn't
+    guaranteed either: if generation/transport already outran playback and the bridge had already
+    finished the turn server-side by the time this `interrupt()` reaches it, `Bridge.interrupt()`'s
+    no-op branch (`interruptedWithNothingToResume`) returns without emitting one. When both gaps
+    lined up — the common case for a clean barge-in on a short reply — nothing ever re-derived the
+    display, and it stayed on `"speaking"` indefinitely despite `stateRef.current` already being
+    correct underneath. Fixed by calling `setState(derivedDisplayState())` directly in
+    `triggerBargeIn`, right after `isPlayingRef.current = false` — the same "snap the display" pattern
+    already used in the `"drained"` handler, just invoked at the one point (the local flush) that's
+    actually guaranteed to happen on every barge-in, instead of at two points that aren't.
 - `src/transcript.ts` — pure reducer for incremental transcript deltas. User deltas are STT interim
-  results (each one replaces the prior partial with the full utterance-so-far); assistant deltas
-  are LLM fragments that concatenate while `final: false`, then get replaced by the complete
-  sentence text on `final: true` (see `Bridge.speakSentence`) — which is why the transcript renders
-  one line per TTS-synthesized sentence, not one line per whole reply.
+  results (each one replaces the prior partial with the full utterance-so-far). Assistant deltas
+  carry the complete text of one TTS-synthesized sentence per `final: true` delta (see
+  `Bridge.speakSentence`), always pushed as a new, already-closed line — one transcript line per
+  sentence, not one line per whole reply. The wire protocol also allows `final: false` assistant
+  fragments meant to concatenate onto a running line (the reducer still supports it, for protocol
+  completeness), but `useVoiceSession.ts` deliberately never feeds those into it — see below.
+  - **Fixed bug, found via manual testing with live providers**: a sentence's `final` transcript
+    delta is emitted by `Bridge.speakSentence` as soon as the server has *sent* all of that
+    sentence's audio chunks over the WS — not when the client has actually *played* them.
+    Generation/transport routinely outrun real-time playback (same root cause as
+    `interruptedWithNothingToResume` and the `interruptFiredRef` bugs above), so several sentences'
+    `final` deltas — sometimes the whole reply — could already be applied to the transcript while
+    the playback worklet was still working through its queue in real time. Barging in then flushed
+    that queue, but the transcript had already rendered text whose audio never finished playing:
+    visually, the assistant appeared to have said its whole piece and *then* gotten barged in on.
+    Fixed by making the client (`useVoiceSession.ts`), not the server, the authority for revealing
+    committed transcript lines: each pushed audio chunk is tagged with a monotonic `seq`;
+    `playback-processor.js`'s `process()` acks a chunk (`{type:"played", seq}`) only once it's
+    actually been written to the speaker output, not when it's dequeued/received. Assistant `final`
+    deltas are held in `pendingFinalsRef`, stamped with the `seq` their sentence's audio ends at, and
+    only applied to visible state once the ack stream confirms playback has reached that point —
+    checked both when a new final arrives (audio may have already caught up) and whenever a new ack
+    arrives (a delta may have just become eligible). `triggerBargeIn`'s local flush discards whatever
+    is still pending outright. Deliberately sentence-granularity, not word-level: a sentence that was
+    95% audible before a flush still gets discarded whole rather than partially shown, since there's
+    no per-word TTS timing available anywhere in this pipeline (raw PCM in, no visemes/alignment) —
+    consistent with the transcript's existing one-line-per-sentence granularity elsewhere. A second,
+    subtler race: a sentence's `final` can legitimately arrive from the server *after* a local flush
+    (its audio was in-flight when `interrupt()` reached the server). The existing
+    `ignoreIncomingAudioRef` already drops that turn's stale *audio* chunks for exactly this window
+    (cleared only once the next legitimate `"state"` message arrives); the transcript handler now
+    checks the same flag before queuing a `final`, since without it the stale delta would get stamped
+    with a `boundarySeq` that a later, *unrelated* turn's playback could satisfy — resurrecting text
+    from a turn that was actually cut off.
+  - **Follow-up fix, found via manual testing right after the one above**: gating `final` deltas on
+    playback wasn't sufficient on its own — the live streaming preview (`final: false` assistant
+    deltas, applied immediately in `pullDialog`, straight from raw LLM text, well before TTS/playback
+    starts on any of it) was still showing the *entire reply* on screen within about a second of the
+    LLM finishing generation, since generation is normally much faster than one sentence's worth of
+    real-time playback. The gated `final` reveals would then overwrite that same line down to just
+    the first sentence once its audio was confirmed played, and append each further sentence as its
+    own turn caught up — visually, "shows the whole message, then erases it and re-reveals it
+    sentence by sentence." Root cause: the live preview and the playback-gated reveal were both
+    writing to the same line and disagreed about what "the transcript" is allowed to show ahead of
+    confirmed audio. Fixed by removing the live preview for assistant deltas entirely rather than
+    trying to make the two agree — `useVoiceSession.ts`'s `"transcript"` case now only ever applies
+    assistant deltas where `final: true` (via the pending-finals path above); `final: false` ones are
+    received and dropped. `StateIndicator` (a separate component, driven by `BridgeState`, not the
+    transcript) already covers "assistant is thinking/speaking" for the window before a sentence's
+    text appears, so nothing is silently unrepresented — the transcript itself now shows only
+    playback-confirmed sentences, one at a time, in order, which is the honest version of what was
+    being asked for in the first place. This also made `transcript.ts`'s old `dropAssistantPartial`
+    helper (added alongside the first fix, to clean up a dangling preview line on barge-in) dead code
+    — removed, since there's no longer any assistant partial line for it to ever find.
 - `src/audio/earcons.ts` — all four earcons (`listening`/`accepted`/`ready`/`failed`) are
   synthesized with Web Audio oscillators on the fly, not shipped as audio files (explicit choice —
   see chat history). Routed through their own `GainNode` straight to the destination, entirely
