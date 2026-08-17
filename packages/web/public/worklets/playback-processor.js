@@ -15,7 +15,11 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (event) => {
       const msg = event.data;
       if (msg.type === "push") {
-        this.queue.push(msg.samples);
+        // seq lets the main thread know exactly which chunks have been
+        // *rendered to the speaker* (via the "played" ack below), as opposed
+        // to merely received/queued — that distinction is what the
+        // transcript reveal logic in useVoiceSession.ts is built on.
+        this.queue.push({ seq: msg.seq, samples: msg.samples });
       } else if (msg.type === "flush") {
         this.queue = [];
         this.readOffset = 0;
@@ -32,10 +36,13 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         continue;
       }
       const current = this.queue[0];
-      output[i] = current[this.readOffset++];
-      if (this.readOffset >= current.length) {
+      output[i] = current.samples[this.readOffset++];
+      if (this.readOffset >= current.samples.length) {
         this.queue.shift();
         this.readOffset = 0;
+        // This chunk has now been fully written to the speaker output —
+        // tell the main thread it's genuinely been heard, not just sent.
+        this.port.postMessage({ type: "played", seq: current.seq });
       }
     }
     // Tell the main thread when playback genuinely runs dry, so it can tell

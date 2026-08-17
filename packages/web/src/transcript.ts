@@ -21,13 +21,18 @@ export function initialTranscriptState(): TranscriptState {
 /**
  * User deltas are STT interim results: each one is the full transcript
  * *so far* for the current utterance, replacing the previous partial
- * outright. Assistant deltas are the opposite while streaming
- * (`final: false`): small LLM fragments meant to be concatenated onto the
- * running line. An assistant `final: true` delta carries the complete
- * sentence text (see Bridge.speakSentence), so it replaces rather than
- * appends, and closes that line — the next fragment starts a new one,
- * which is what gives the transcript one line per TTS-synthesized
- * sentence rather than one line per whole reply.
+ * outright. Assistant deltas carry the complete text of one
+ * TTS-synthesized sentence per `final: true` delta (see
+ * `Bridge.speakSentence`), always pushed as a new, already-closed line —
+ * which is what gives the transcript one line per sentence rather than one
+ * line per whole reply. The wire protocol also allows `final: false`
+ * assistant fragments meant to concatenate onto a running line (handled by
+ * the `else` branch below), but useVoiceSession.ts deliberately never feeds
+ * those into this reducer: they're raw LLM text, generated well before
+ * TTS/playback confirms any of it was actually said, and showing them live
+ * was the direct cause of a transcript/audio desync bug (see CLAUDE.md) —
+ * so that branch stays here for protocol completeness, not because the
+ * client currently exercises it for assistant deltas.
  */
 export function applyTranscriptDelta(state: TranscriptState, delta: TranscriptDelta): TranscriptState {
   const lines = state.lines.slice();

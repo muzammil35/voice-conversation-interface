@@ -9,7 +9,7 @@ import { MicVAD } from "@ricky0123/vad-web";
 // its default same-directory-as-the-wasm-binary lookup.
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.wasm?url";
 import ortWasmMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.mjs?url";
-import type { BridgeState } from "@voice-agent/core";
+import type { BridgeState, TranscriptDelta } from "@voice-agent/core";
 import { SAMPLE_RATE } from "./audio/constants";
 import { playEarcon } from "./audio/earcons";
 import { parseServerMessage } from "./ws/protocol";
@@ -101,6 +101,26 @@ export function useVoiceSession(): VoiceSession {
   const ignoreIncomingAudioRef = useRef(false);
   const micVadRef = useRef<MicVAD | null>(null);
   const lastSpeechProbRef = useRef(0);
+  // Audio chunks are tagged with a monotonic seq as they're pushed to the
+  // playback worklet; the worklet acks each one (via "played", see
+  // playback-processor.js) only once it's actually been rendered to the
+  // speaker. audioSeqRef is "how much audio has been sent to the worklet so
+  // far"; playedSeqRef is "how much of that has actually been heard" — the
+  // gap between them is exactly the not-yet-audible tail that caused the
+  // transcript/audio desync (see pendingFinalsRef below).
+  const audioSeqRef = useRef(0);
+  const playedSeqRef = useRef(0);
+  // "final" assistant transcript deltas (see Bridge.speakSentence) arrive as
+  // soon as the *server* has sent all of a sentence's audio, which is well
+  // before the client has finished *playing* it — generation/transport
+  // routinely outrun real-time playback (see assistantIsActive()'s doc
+  // comment). Applying a final delta immediately would show a sentence as
+  // "said" before it's audible, so instead it's held here — stamped with the
+  // audioSeqRef boundary its audio ends at — until playedSeqRef confirms
+  // that much has genuinely played. A barge-in flush discards whatever's
+  // still pending here rather than applying it, since that audio was cut off
+  // and never confirmed heard in full.
+  const pendingFinalsRef = useRef<{ delta: TranscriptDelta; boundarySeq: number }[]>([]);
 
   const disconnect = useCallback(() => {
     wsRef.current?.close();
@@ -122,6 +142,9 @@ export function useVoiceSession(): VoiceSession {
     interruptFiredRef.current = false;
     ignoreIncomingAudioRef.current = false;
     lastSpeechProbRef.current = 0;
+    audioSeqRef.current = 0;
+    playedSeqRef.current = 0;
+    pendingFinalsRef.current = [];
   }, []);
 
   const connect = useCallback(async () => {
@@ -157,7 +180,12 @@ export function useVoiceSession(): VoiceSession {
 
     const playbackNode = new AudioWorkletNode(ctx, "playback-processor", { outputChannelCount: [1] });
     playbackNode.connect(ctx.destination);
-    playbackNode.port.onmessage = (event: MessageEvent<{ type: string }>) => {
+    playbackNode.port.onmessage = (event: MessageEvent<{ type: string; seq?: number }>) => {
+      if (event.data.type === "played" && typeof event.data.seq === "number") {
+        playedSeqRef.current = event.data.seq;
+        drainPendingFinals();
+        return;
+      }
       if (event.data.type === "drained") {
         isPlayingRef.current = false;
         // Playback just genuinely stopped. If the bridge already raced ahead
@@ -194,6 +222,18 @@ export function useVoiceSession(): VoiceSession {
       return stateRef.current === "speaking" || stateRef.current === "thinking" || isPlayingRef.current;
     }
 
+    // Applies any pending "final" assistant transcript deltas whose audio
+    // has now been confirmed played (see pendingFinalsRef's doc comment).
+    // Called whenever playedSeqRef advances or a new final delta arrives —
+    // either can be the one that makes a pending entry newly eligible.
+    function drainPendingFinals() {
+      while (pendingFinalsRef.current.length > 0 && pendingFinalsRef.current[0].boundarySeq <= playedSeqRef.current) {
+        const { delta } = pendingFinalsRef.current.shift()!;
+        transcriptStateRef.current = applyTranscriptDelta(transcriptStateRef.current, delta);
+      }
+      setTranscript(transcriptStateRef.current.lines);
+    }
+
     // stateRef is the single source of truth for "what did the bridge last
     // say" — this derives what to actually render from it. The two can
     // diverge because the bridge routinely reports "listening" (or the next
@@ -224,6 +264,24 @@ export function useVoiceSession(): VoiceSession {
       // pause/resume decision; that would be too slow to gate playback on.
       playbackNode.port.postMessage({ type: "flush" });
       isPlayingRef.current = false;
+      // Snap the displayed state now, the same way the "drained" handler
+      // does — and it's load-bearing here, not just a nicety: "drained"
+      // itself never fires after a flush (queue is cleared synchronously,
+      // before the next process() callback would notice it ran dry), and
+      // the server may never send a follow-up "state" message either — if
+      // generation/transport already outran playback and the bridge had
+      // already finished this turn server-side by the time this interrupt()
+      // arrives, it's a documented no-op (interruptedWithNothingToResume)
+      // that returns without emitting one. Without this call, derivedDisplayState()
+      // would never be re-evaluated, and the UI stays pinned on "speaking"
+      // indefinitely even though playback has genuinely stopped.
+      setState(derivedDisplayState());
+      // Whatever's still pending here was cut off before its audio was
+      // confirmed fully played — discard rather than show text the user
+      // never actually heard in full. (The live LLM-text preview that used
+      // to need the same treatment here no longer exists — see the
+      // "transcript" case's assistant-non-final branch below.)
+      pendingFinalsRef.current = [];
       // The server may have already sent (and this socket may still be
       // delivering) a few more audio chunks for the turn we just aborted
       // — they were in flight before the interrupt message reached it.
@@ -237,6 +295,10 @@ export function useVoiceSession(): VoiceSession {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "interrupt" }));
     };
 
+    /* 
+    mic-capture path that sends PCM16 audio chunk to server as a raw binary WS frame.
+    Keeps running regardless of barge-in state, feeds Deepgram STT
+    */
     micNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(event.data);
     };
@@ -259,7 +321,7 @@ export function useVoiceSession(): VoiceSession {
       // (including echo/ambient noise) reaches this threshold unfiltered.
       // If self-triggering on the assistant's own TTS leaking into the mic
       // shows up in live testing, this is the first knob to revert.
-      positiveSpeechThreshold: 0.2,
+      positiveSpeechThreshold: 0.3,
       // Reuse the mic stream we already have and never actually release it
       // between pause/resume — this VAD instance's own lifecycle shouldn't
       // fight with the STT pipeline's need for a continuously-open stream.
@@ -348,8 +410,40 @@ export function useVoiceSession(): VoiceSession {
             setState(derivedDisplayState());
             break;
           case "transcript":
-            transcriptStateRef.current = applyTranscriptDelta(transcriptStateRef.current, msg.delta);
-            setTranscript(transcriptStateRef.current.lines);
+            if (msg.delta.speaker === "assistant" && msg.delta.final) {
+              // ignoreIncomingAudioRef means this turn's trailing audio
+              // chunks are already being silently dropped (see triggerBargeIn
+              // and the binary branch below) because they're in-flight
+              // leftovers from a turn we already aborted locally. A "final"
+              // for that same stale turn is subject to the identical race —
+              // and worse than just showing stale text, queuing it would
+              // stamp it with whatever audioSeqRef happens to be *now* (its
+              // own chunks were just dropped, so that number means nothing
+              // for it), which a later unrelated turn's playback could
+              // satisfy and wrongly resurrect this text. Drop it outright,
+              // same as the audio it belongs to.
+              if (ignoreIncomingAudioRef.current) break;
+              // Hold until playback confirms this sentence's audio has
+              // actually been heard — see pendingFinalsRef's doc comment.
+              pendingFinalsRef.current.push({ delta: msg.delta, boundarySeq: audioSeqRef.current });
+              drainPendingFinals();
+            } else if (msg.delta.speaker === "assistant") {
+              // Streaming (`final: false`) assistant deltas are raw LLM
+              // text, emitted the instant the dialog generates it — well
+              // before TTS/playback even starts on it (see pullDialog).
+              // Showing that as a live "typing" preview is what caused the
+              // original bug this pending-finals gating fixed: the whole
+              // reply would render immediately, then get overwritten
+              // sentence-by-sentence as playback caught up, looking like
+              // "shows everything, then erases and re-reveals it." There's
+              // no way to show a preview here without leaking unconfirmed
+              // text, so it's dropped outright — `StateIndicator` already
+              // covers "assistant is thinking/speaking" while a sentence's
+              // audio is in flight but not yet confirmed played.
+            } else {
+              transcriptStateRef.current = applyTranscriptDelta(transcriptStateRef.current, msg.delta);
+              setTranscript(transcriptStateRef.current.lines);
+            }
             break;
           case "earcon":
             playEarcon(ctx, earconGain, msg.sound);
@@ -364,7 +458,8 @@ export function useVoiceSession(): VoiceSession {
         const float32 = new Float32Array(int16.length);
         for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 0x8000;
         isPlayingRef.current = true;
-        playbackNode.port.postMessage({ type: "push", samples: float32 }, [float32.buffer]);
+        const seq = ++audioSeqRef.current;
+        playbackNode.port.postMessage({ type: "push", seq, samples: float32 }, [float32.buffer]);
       }
     };
 
