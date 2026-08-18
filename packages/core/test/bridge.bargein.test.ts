@@ -4,6 +4,7 @@ import { StubDialog } from "../src/dialog/stubDialog";
 import { FakeStt } from "../src/fakes/fakeStt";
 import { FakeLlm } from "../src/fakes/fakeLlm";
 import { FakeTts } from "../src/fakes/fakeTts";
+import type { TTS } from "../src/interfaces/tts";
 import { RecordingOutput } from "./helpers/recordingOutput";
 import { waitUntil } from "./helpers/waitUntil";
 import { emptyAudioStream } from "./helpers/audio";
@@ -162,6 +163,37 @@ describe("barge-in", () => {
     const spoken = tts.calls.join(" ");
     expect(spoken).not.toContain("Second sentence here."); // remainder discarded, never spoken
     expect(spoken).not.toContain("Third sentence here.");
+  });
+
+  it("stays speaking long enough for a genuine mid-reply interrupt to be caught, even against a TTS provider that streams with no artificial delay", async () => {
+    // Regression test for a real bug found via live testing (see CLAUDE.md):
+    // real providers (e.g. ElevenLabs' flash model) stream bytes as fast as
+    // they can generate+transmit them, far faster than the client actually
+    // takes to play that audio out loud. Without pacing onAudioChunk
+    // emission to real playback speed, the turn finishes and state flips
+    // back to "listening" almost instantly, so a genuine barge-in always
+    // lands after the bridge already considers the turn over -- every
+    // interrupt() became a no-op, and the next utterance was always treated
+    // as a fresh turn instead of reaching "paused". This TTS fake has no
+    // delayMs at all (worse than any real provider); each chunk's byte
+    // length alone represents ~150ms of audio, which paceForPlayback must
+    // convert into an actual wait.
+    const stt = new FakeStt([{ text: "tell me a story", final: true }]);
+    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
+    const tts: TTS = {
+      async *synthesizeStream() {
+        yield new Uint8Array(4800); // 150ms @ 16kHz PCM16 mono, no delay before/after
+      },
+    };
+    const output = new RecordingOutput();
+    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt(); // fired the instant speech starts, like a real VAD onset
+
+    await waitUntil(() => bridge.getState() === "paused", { timeoutMs: 1000 });
+    expect(bridge.getState()).toBe("paused"); // not "listening" -- the turn was still genuinely live
   });
 
   it("treats a non-resume utterance after interruption as a fresh turn, abandoning the old reply", async () => {

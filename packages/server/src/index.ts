@@ -6,6 +6,7 @@ import { audioStreamFromWs } from "./audioStreamFromWs";
 import { WsBridgeOutput } from "./wsBridgeOutput";
 import { parseClientMessage } from "./wireProtocol";
 import { serveStatic } from "./staticFiles";
+import { SAMPLE_RATE } from "./constants";
 
 const PORT = Number(process.env.PORT ?? 8080);
 
@@ -44,7 +45,7 @@ wss.on("connection", (ws: WebSocket) => {
   const { stt, llm, tts } = createPipeline();
   const dialog = new StubDialog(llm);
   const output = new WsBridgeOutput(ws);
-  const bridge = new Bridge({ stt, tts, dialog, output });
+  const bridge = new Bridge({ stt, tts, dialog, output, options: { audioSampleRateHz: SAMPLE_RATE } });
 
   ws.on("message", (data, isBinary) => {
     if (isBinary) return; // audio frames are consumed by audioStreamFromWs below

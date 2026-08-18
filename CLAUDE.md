@@ -136,6 +136,32 @@ deployment.
     through to `processNewTurn` — otherwise saying "stop" right as a reply finishes got answered
     conversationally ("I am stopping") instead of silently complying, since from the bridge's state
     machine there was no live turn left to formally cancel.
+  - `speakSentence`/`paceForPlayback`: **a real bug found via live testing that made pause/resume
+    appear completely non-functional in the deployed app**, not just an occasional race — every
+    single barge-in landed as `interruptedWithNothingToResume` (see above) and got treated as a
+    fresh turn, `paused` state was never reached, no matter what was said. Root cause: real TTS
+    providers stream bytes as fast as they can generate+transmit them — ElevenLabs' `flash` model
+    especially, chosen for low first-byte latency, not for pacing output to match real-time
+    playback — and `elevenLabsTts.ts` forwards each `reader.read()` chunk immediately, with no
+    throttling anywhere in the pipeline. A multi-sentence reply's *entire* audio can be generated
+    and pushed to the client in well under a second, while actually playing it out loud takes
+    several seconds. Since `consumeQueue`/`currentTurn` only track how fast bytes were *sent*, not
+    how long the client takes to *play* them, the bridge considered the turn fully done and flipped
+    back to `listening` almost immediately after speech started — long before a human listening in
+    real time could physically react and barge in. This is the same "generation/transport outruns
+    real-time playback" fact already documented throughout this file (the `interruptFiredRef`,
+    transcript-reveal, and `interruptedWithNothingToResume` bugs above are all downstream symptoms
+    of it), but until now nothing addressed the root cause — those fixes all worked around
+    *client-side* fallout while the *server* still closed out turns instantly. Fixed by adding
+    `paceForPlayback`: after each `onAudioChunk`, sleep roughly that chunk's real playback duration
+    (computed from PCM16 byte length against `audioSampleRateHz`, a new `BridgeOptions` field the
+    server wires to its existing `SAMPLE_RATE` constant), checked in 20ms increments rather than one
+    long sleep so a genuine `interrupt()` is still noticed promptly instead of waiting out a whole
+    chunk. This keeps the bridge's "still speaking" window honest against wall-clock time, which is
+    what makes `paused` reachable at all against a fast provider. Verified with a regression test
+    (`bridge.bargein.test.ts`, "stays speaking long enough...") using a TTS fake with zero artificial
+    delay — chunk byte length alone represents the duration — confirmed to fail without the fix
+    (times out waiting for `paused`) and pass with it.
   - Sentence-chunked TTS pipelining: `pullDialog` and `consumeQueue` run concurrently
     (`Promise.all`) via a small `AsyncQueue`, so TTS for sentence 1 can be playing while the LLM is
     still generating sentence 2+. This is how "TTS streams as the LLM streams" is satisfied given

@@ -2,7 +2,7 @@ import type { STT } from "../interfaces/stt";
 import type { TTS } from "../interfaces/tts";
 import type { Dialog } from "../dialog/dialog";
 import type { ToBridge } from "../dialog/protocol";
-import type { AudioStream } from "../types";
+import type { AudioChunk, AudioStream } from "../types";
 import type { BridgeOutput, BridgeState } from "./output";
 import { Turn } from "./turn";
 import { extractSentences } from "./sentences";
@@ -17,6 +17,13 @@ export interface BridgeOptions {
   /** Phrases in the utterance right after a pause that mean "just wait" —
    * per spec: "'Hold on' pauses", distinct from both resume and cancel. */
   pausePhrases?: string[];
+  /** PCM16 mono sample rate (Hz) of the AudioChunk bytes TTS yields — used
+   * to pace onAudioChunk emission to roughly real playback speed (see
+   * speakSentence/paceForPlayback). Must match whatever the wired TTS
+   * adapter actually produces; defaults to this project's pipeline-wide
+   * 16kHz (duplicated across packages/server and packages/web rather than
+   * imported — see CLAUDE.md). */
+  audioSampleRateHz?: number;
 }
 
 const DEFAULT_OPTIONS: Required<BridgeOptions> = {
@@ -24,6 +31,7 @@ const DEFAULT_OPTIONS: Required<BridgeOptions> = {
   resumePhrases: ["keep going", "continue", "go on", "go ahead"],
   cancelPhrases: ["cancel", "never mind", "nevermind", "stop", "forget it"],
   pausePhrases: ["hold on", "hold up", "wait", "one sec", "one second", "give me a second"],
+  audioSampleRateHz: 16000,
 };
 
 export interface BridgeDeps {
@@ -295,9 +303,35 @@ export class Bridge {
     for await (const chunk of this.tts.synthesizeStream(sentence)) {
       if (turn.aborted) break;
       this.output.onAudioChunk(chunk);
+      await this.paceForPlayback(chunk, turn);
     }
     if (!turn.aborted) {
       this.output.onTranscriptDelta({ speaker: "assistant", text: sentence, final: true });
+    }
+  }
+
+  // Real TTS providers stream bytes as fast as they can generate+transmit
+  // them (e.g. ElevenLabs' flash model, optimized for low first-byte
+  // latency, not for matching real-time playback speed) — often much faster
+  // than the client actually takes to play the audio out loud. Without this,
+  // consumeQueue (and therefore currentTurn) finishes and state flips back
+  // to "listening" almost as soon as synthesis is done, well before a human
+  // has had time to react — so a genuine mid-reply interrupt() almost always
+  // lands *after* the bridge already considers the turn over, hits the
+  // no-op branch (see interruptedWithNothingToResume's doc comment), and the
+  // next utterance gets treated as a fresh turn instead of resumed. Found
+  // live: barge-in never reached "paused" at all. Pacing emission to roughly
+  // real playback speed keeps "still speaking" honest. Checked in small
+  // increments rather than one sleep(fullDuration) so a genuine interrupt()
+  // is still noticed promptly instead of waiting out the whole chunk.
+  private async paceForPlayback(chunk: AudioChunk, turn: Turn): Promise<void> {
+    const bytesPerSample = 2; // PCM16
+    const tickMs = 20;
+    let remainingMs = (chunk.length / bytesPerSample / this.options.audioSampleRateHz) * 1000;
+    while (remainingMs > 0 && !turn.aborted) {
+      const wait = Math.min(tickMs, remainingMs);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      remainingMs -= wait;
     }
   }
 
