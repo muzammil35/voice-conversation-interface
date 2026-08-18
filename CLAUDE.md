@@ -457,12 +457,47 @@ everywhere else, check that first. The local-dev `.env.local` escape hatch
 the browser's perspective there — so the fallback if the automatic rewrite ever fails is checking
 port 8080's real forwarded URL in the Ports tab and setting `VITE_WS_URL` to that directly.
 
+A second live-Codespace test round (with the WS URL fix above already in) found two more real
+bugs, one of them serious enough to affect any fresh clone, not just Codespaces:
+
+3. **The Silero VAD model was silently broken for anyone but the original committer.**
+   `.gitattributes` tracked `packages/web/public/vad/silero_vad_v5.onnx` via Git LFS. Checked what
+   Git itself actually has stored for that path (`git cat-file -p HEAD:...`, bypassing local LFS
+   smudging) — a 132-byte pointer file, not the real ~2.3MB model. Locally this was invisible
+   because this machine has `git-lfs` installed and configured, which silently smudges the pointer
+   back into the real file on checkout — but a fresh clone anywhere without LFS configured (the
+   Codespaces devcontainer image, confirmed; quite possibly a grader's machine too) gets the literal
+   132-byte pointer text on disk, and onnxruntime-web tries to parse that as the ONNX protobuf
+   format and fails: `Failed to load model because protobuf parsing failed`. This is not a
+   Codespaces-specific bug — it's a repo-wide fragility that happened to surface there first.
+   **Fixed by dropping LFS for this file entirely** (deleted `.gitattributes`, `git rm --cached` +
+   `git add` to re-store the real ~2.3MB binary directly in git) rather than trying to make every
+   environment have LFS configured correctly — the file is small enough that plain git storage is
+   just the more robust choice here, removing an entire dependency instead of patching around it.
+4. **The WS connection (with the correct URL from fix #2) still failed to connect.** Confirmed the
+   derived URL itself was right (`wss://<codespace>-8080.app.github.dev/ws`) — the connection
+   attempt itself was being rejected. Root cause: Codespaces forwards ports as **private by
+   default**, gated behind an authenticated Codespaces session. That's transparent for an ordinary
+   page load (5173, opened directly in an authenticated browser tab) but a WebSocket upgrade request
+   from that page to a *different-origin* forwarded port (8080) doesn't carry the same session the
+   same way, and the connection just fails outright. Fixed by setting `"visibility": "public"` on
+   port 8080 in `devcontainer.json` — same reasoning as `--allow-unauthenticated` on the Cloud Run
+   deploy: this app has no auth of its own, so there's nothing private visibility was actually
+   protecting, just blocking the one connection that needs to happen. **Only applies to newly
+   created/rebuilt Codespaces** — an already-running Codespace needs this flipped manually (Ports
+   tab → right-click 8080 → Port Visibility → Public) to pick it up without a rebuild.
+
+One 404 also appeared in the same console output that wasn't diagnosed — didn't match either bug
+above (the LFS bug returns 200 with wrong content, not 404). Watch for it on the next retest; if it
+recurs, get the exact resource URL before guessing further.
+
 **Not started — real risk given the time left, prioritize these:**
 
-1. **Retest Codespaces with the WS URL fix, and check the COOP/COEP-passthrough question above** —
-   a Codespace has now actually been opened once and caught real bugs (see above, both fixed), but
-   that was before the client-side WS URL fix; needs one more real pass to confirm it now connects
-   end-to-end and that barge-in actually works there too.
+1. **Retest Codespaces with all four fixes above (WS URL derivation, LFS model, public port, plus
+   still checking COOP/COEP passthrough)** — two live-Codespace test rounds have now caught four
+   real bugs and fixed them, but nothing has yet been confirmed working *end-to-end* in one pass:
+   page loads, WS connects, mic capture works, Silero VAD initializes, and barge-in actually fires.
+   Also still unexplained: one 404 in the console from the second round, not yet diagnosed.
 2. **Mobile browser testing over the deployed HTTPS URL** — mic permission flow specifically,
    entirely unverified so far. The deployment above makes this testable now.
 3. **Decide + implement the resume-truncation fix** (see "Known gap" below) — or explicitly decide

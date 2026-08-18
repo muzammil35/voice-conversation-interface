@@ -223,6 +223,10 @@ install` on create, and both dev ports (5173 web, 8080 WS/API) forwarded.
    access needs it opened as a real page, not just the embedded preview panel — use the "Open in
    Browser" button on that forwarded port, so you get the actual `https://*.app.github.dev` URL
    (forwarded ports are HTTPS, which mic access requires).
+4. Port 8080 (the WS server) is configured `"visibility": "public"` in `devcontainer.json` — but
+   that only takes effect for a newly created or rebuilt Codespace. If you're on one that already
+   existed before this setting was added, the WS connection will fail until you flip it manually:
+   **Ports tab → right-click 8080 → Port Visibility → Public.**
 
 The one real wrinkle here — worth knowing about, not just an implementation detail — is that the
 web app (5173) and the WS/API server (8080) get forwarded to *different* hostnames in Codespaces
@@ -246,6 +250,21 @@ set `VITE_WS_URL` to it manually in `packages/web/.env.local`, not the `localhos
 Deployment section below for why those headers matter to Silero VAD specifically — still hasn't
 been confirmed against a real Codespace. If the page loads and connects but barge-in doesn't work,
 that's the next thing to check.)*
+
+Two more real bugs surfaced live-testing this, one of which isn't actually Codespaces-specific:
+
+- **The WS connection can still fail even with the right URL** — Codespaces forwards ports as
+  private by default, gated behind an authenticated session. A normal page load carries that fine;
+  a WebSocket upgrade from the 5173 page to the different-origin 8080 port doesn't the same way, and
+  the connection just gets rejected. That's what step 4 above fixes.
+- **The Silero VAD model can fail to load with `Failed to load model because protobuf parsing
+  failed`** — this one isn't Codespaces-specific, it can hit *any* fresh clone. The model file
+  (`packages/web/public/vad/silero_vad_v5.onnx`) used to be Git-LFS-tracked; if the machine cloning
+  the repo doesn't have Git LFS configured, it gets a ~130-byte LFS pointer file instead of the real
+  ~2.3MB model, and onnxruntime-web tries to parse that text as the ONNX protobuf format. Fixed by
+  dropping LFS for this file and committing the real binary directly — small enough that plain git
+  storage is simply the more robust choice here. If you're on an older clone from before this fix,
+  `git pull` and this should resolve itself.
 
 ## Deployment
 

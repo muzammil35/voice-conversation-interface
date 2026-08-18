@@ -10,7 +10,16 @@
     },
     "8080": {
       "label": "WS/API server",
-      "onAutoForward": "silent"
+      "onAutoForward": "silent",
+      // Codespaces forwards ports as private by default, which gates
+      // access behind an authenticated Codespaces session — that works
+      // fine for an ordinary page load (5173), but a WebSocket upgrade
+      // request from the 5173 page to this different-origin port doesn't
+      // carry that the same way, and the connection just fails outright.
+      // Confirmed live. This app has no auth of its own anyway (same
+      // reasoning as --allow-unauthenticated on the Cloud Run deploy), so
+      // there's nothing private-visibility would actually be protecting.
+      "visibility": "public"
     }
   }
   // Originally tried deriving the WS server's forwarded URL here via
