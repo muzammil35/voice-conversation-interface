@@ -116,6 +116,20 @@ export function useVoiceSession(): VoiceSession {
   const ctxRef = useRef<AudioContext | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  // Detached <audio> element the assistant's TTS is actually routed through
+  // (see the MediaStreamAudioDestinationNode wiring below) rather than
+  // straight to ctx.destination — an attempt at the echo-cancellation gap
+  // documented above VAD_MIN_SPEECH_MS: raw AudioWorkletNode output isn't
+  // guaranteed to register as an echo reference for the mic's
+  // echoCancellation constraint on every browser, since browsers' built-in
+  // AEC is commonly implemented around recognized playback elements
+  // (<audio>/<video>/RTCPeerConnection), not arbitrary Web Audio API
+  // destinations. Routing through a real element gives the browser's AEC an
+  // actual chance to cancel it. Not proven to fix the self-triggering gap —
+  // needs live testing to confirm; if it doesn't help, the gap is still the
+  // known, accepted one documented above (headphones is the reliable
+  // mitigation either way).
+  const playbackAudioElRef = useRef<HTMLAudioElement | null>(null);
   const stateRef = useRef<BridgeState>("idle");
   const transcriptStateRef = useRef(initialTranscriptState());
   const interruptFiredRef = useRef(false);
@@ -155,6 +169,11 @@ export function useVoiceSession(): VoiceSession {
     micVadRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    if (playbackAudioElRef.current) {
+      playbackAudioElRef.current.pause();
+      playbackAudioElRef.current.srcObject = null;
+      playbackAudioElRef.current = null;
+    }
     void ctxRef.current?.close();
     ctxRef.current = null;
     setConnected(false);
@@ -201,7 +220,14 @@ export function useVoiceSession(): VoiceSession {
     wsRef.current = ws;
 
     const playbackNode = new AudioWorkletNode(ctx, "playback-processor", { outputChannelCount: [1] });
-    playbackNode.connect(ctx.destination);
+    // Routed through a real <audio> element rather than straight to
+    // ctx.destination — see playbackAudioElRef's doc comment above for why.
+    const playbackDest = ctx.createMediaStreamDestination();
+    playbackNode.connect(playbackDest);
+    const playbackAudioEl = new Audio();
+    playbackAudioEl.srcObject = playbackDest.stream;
+    playbackAudioElRef.current = playbackAudioEl;
+    void playbackAudioEl.play();
     playbackNode.port.onmessage = (event: MessageEvent<{ type: string; seq?: number }>) => {
       if (event.data.type === "played" && typeof event.data.seq === "number") {
         playedSeqRef.current = event.data.seq;

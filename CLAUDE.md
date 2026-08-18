@@ -404,6 +404,27 @@ Run tests: `npm test` (from repo root or `packages/core`). Typecheck: `npm run t
     `triggerBargeIn`, right after `isPlayingRef.current = false` — the same "snap the display" pattern
     already used in the `"drained"` handler, just invoked at the one point (the local flush) that's
     actually guaranteed to happen on every barge-in, instead of at two points that aren't.
+  - **Echo self-triggering, a known/documented gap, not a new bug**: the RMS-energy gate was replaced
+    with Silero VAD (a real speech classifier) specifically to stop *ambient noise* from
+    false-triggering barge-in, but Silero can't distinguish "the user is talking" from "the room's
+    speakers are audible in the mic" by content alone — the assistant's own leaked TTS audio is
+    genuinely speech-shaped. A confidence-gate specifically for this was tried and reverted (see the
+    block comment above `VAD_MIN_SPEECH_MS`): live testing found it rejected real barge-in attempts
+    (confidences as low as 0.40) without measurable evidence it was still catching real echo. Flagged
+    again when it kept resurfacing live. One concrete, scoped attempt made at the fix: assistant
+    playback was going straight from the `playback-processor` `AudioWorkletNode` to `ctx.destination`
+    — not through an `<audio>` element or `RTCPeerConnection` — and browsers' `echoCancellation`
+    constraint on `getUserMedia` (already enabled) isn't guaranteed to register arbitrary Web Audio
+    API destination output as a recognized AEC reference signal on every browser, since built-in AEC
+    implementations are commonly built around recognized playback elements. Rerouted playback through
+    a `MediaStreamAudioDestinationNode` feeding a detached `<audio>` element (`playbackAudioElRef`) —
+    earcons deliberately left on `ctx.destination` directly, since short synthesized tones are
+    unlikely to read as speech to Silero regardless. Verified only that this doesn't break
+    anything (typecheck clean, connects/plays/disconnects with no console errors in a real Chrome
+    tab) — **not** verified to actually reduce self-triggering, which needs a live acoustic test (real
+    speaker/mic loopback) no automated check here can produce. If it doesn't measurably help, the
+    real fix is a reference-signal-aware software AEC, explicitly out of scope for this PoC; headphones
+    remains the reliable practical mitigation either way.
 - `src/transcript.ts` — pure reducer for incremental transcript deltas. User deltas are STT interim
   results (each one replaces the prior partial with the full utterance-so-far). Assistant deltas
   carry the complete text of one TTS-synthesized sentence per `final: true` delta (see
