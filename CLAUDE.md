@@ -429,22 +429,40 @@ IAM gotcha hit along the way, plus the missing-COOP/COEP-headers bug found and f
 Silero VAD's shared-memory WASM build silently disabled client-side barge-in in production until
 that redeploy).
 
-**GitHub Codespaces support** — config exists (`.devcontainer/devcontainer.json`) but is **not yet
-verified against a real, live Codespace**, only reasoned through against Codespaces' documented
-behavior; flagging that distinction explicitly rather than calling it done. What it handles: Node 20
-image, `npm install` on create, both dev ports forwarded, and — the one real wrinkle — the web app
-(5173) and WS server (8080) get forwarded to *different* hostnames in Codespaces (unlike local dev
-or the Cloud Run deploy, where they're same-origin), so `useVoiceSession.ts`'s same-origin default
-for the WS URL would otherwise be wrong there; `remoteEnv` derives the correct forwarded WS URL from
-Codespaces' own `CODESPACE_NAME`/`GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN` env vars. Also unverified:
-whether Codespaces' port-forwarding proxy passes through the COOP/COEP headers Silero VAD needs (see
-above) — if barge-in doesn't work in Codespaces specifically but does everywhere else, check that
-first. See README's Codespaces section for the manual `VITE_WS_URL` fallback either way.
+**GitHub Codespaces support** — config exists (`.devcontainer/devcontainer.json`), and has now
+actually been opened in a live Codespace (not just reasoned through), which caught two real bugs:
+
+1. **`sh: 1: concurrently: not found`** on first `npm run dev` — `postCreateCommand`'s `npm install`
+   can still be running when a terminal opens and you try `npm run dev` before it's done. Not a
+   broken devcontainer, just a race; re-running `npm install` fixes it. Documented in README as a
+   known gotcha rather than "fixed," since it's inherent to `postCreateCommand` timing, not
+   something in this repo's control.
+2. **The WS connection never resolved** — `echo $VITE_WS_URL` printed nothing. The original fix
+   (`devcontainer.json`'s `remoteEnv` with `${containerEnv:CODESPACE_NAME}` /
+   `${containerEnv:GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}` substitution) was wrong: those vars
+   don't exist as container-level env at the point `remoteEnv` gets evaluated — Codespaces injects
+   them later, via shell profile scripts when a terminal actually starts. Removed that from
+   `devcontainer.json` entirely and fixed it client-side instead: `defaultWsUrl()` in
+   `packages/web/src/useVoiceSession.ts` now detects a Codespaces-forwarded hostname (the `-5173.`
+   port segment Codespaces bakes into the forwarded domain) directly from `window.location.host` at
+   runtime and rewrites it to `-8080.` for the WS server — no devcontainer-level config or env var
+   needed at all, so nothing about it can be a timing/injection problem the way `remoteEnv` was.
+   Verified the regex against Codespaces hostnames, `localhost:5173`, and the Cloud Run production
+   hostname — only rewrites the Codespaces case, as intended.
+
+Still unverified: whether Codespaces' port-forwarding proxy passes through the COOP/COEP headers
+Silero VAD needs (see above) — if barge-in doesn't work in Codespaces specifically but does
+everywhere else, check that first. The local-dev `.env.local` escape hatch
+(`ws://localhost:8080/ws`) still doesn't apply in Codespaces — "localhost" isn't the container from
+the browser's perspective there — so the fallback if the automatic rewrite ever fails is checking
+port 8080's real forwarded URL in the Ports tab and setting `VITE_WS_URL` to that directly.
 
 **Not started — real risk given the time left, prioritize these:**
 
-1. **Actually open a Codespace and verify the above** — the config is written but nothing about it
-   has been confirmed against the real thing yet.
+1. **Retest Codespaces with the WS URL fix, and check the COOP/COEP-passthrough question above** —
+   a Codespace has now actually been opened once and caught real bugs (see above, both fixed), but
+   that was before the client-side WS URL fix; needs one more real pass to confirm it now connects
+   end-to-end and that barge-in actually works there too.
 2. **Mobile browser testing over the deployed HTTPS URL** — mic permission flow specifically,
    entirely unverified so far. The deployment above makes this testable now.
 3. **Decide + implement the resume-truncation fix** (see "Known gap" below) — or explicitly decide

@@ -19,6 +19,25 @@ const WS_URL = import.meta.env.VITE_WS_URL || defaultWsUrl();
 
 function defaultWsUrl(): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  // GitHub Codespaces forwards each port to a different hostname, with the
+  // port number baked in as a "-<port>" segment right before the domain
+  // (e.g. <name>-5173.app.github.dev) — same-origin derivation below would
+  // otherwise point the WS connection at the web server's own forwarded
+  // host instead of the actual WS server on 8080. Detected and rewritten
+  // here from window.location.host itself, at runtime, in the browser —
+  // NOT via devcontainer.json env-var substitution (tried that first;
+  // ${containerEnv:CODESPACE_NAME} doesn't actually resolve, confirmed live
+  // — Codespaces injects that var later via shell profile scripts when a
+  // terminal starts, not as container-level env visible at the point
+  // devcontainer.json's remoteEnv gets evaluated). The regex doesn't
+  // hardcode "app.github.dev" specifically so a forwarding-domain change
+  // doesn't silently break this; "-5173" only ever appears here as
+  // Codespaces' own port-forwarding hostname convention — plain "5173" in
+  // "localhost:5173" has no leading "-", so this can't misfire there.
+  const codespacesMatch = window.location.host.match(/^(.+)-5173(\..+)$/);
+  if (codespacesMatch) {
+    return `wss://${codespacesMatch[1]}-8080${codespacesMatch[2]}/ws`;
+  }
   return `${proto}//${window.location.host}/ws`;
 }
 
