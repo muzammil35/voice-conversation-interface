@@ -141,6 +141,29 @@ describe("barge-in", () => {
     expect(bridge.getState()).toBe("listening");
   });
 
+  it("discards the held remainder on 'never mind', abandoning the old reply for good", async () => {
+    const stt = new FakeStt([
+      { text: "tell me a story", final: true },
+      { text: "never mind", final: true, delayMs: 150 },
+    ]);
+    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
+    const tts = new FakeTts({ chunkCount: 3, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+
+    expect(llm.calls.length).toBe(1); // cancel never re-asks the LLM
+    const spoken = tts.calls.join(" ");
+    expect(spoken).not.toContain("Second sentence here."); // remainder discarded, never spoken
+    expect(spoken).not.toContain("Third sentence here.");
+  });
+
   it("treats a non-resume utterance after interruption as a fresh turn, abandoning the old reply", async () => {
     const stt = new FakeStt([
       { text: "tell me a story", final: true },
