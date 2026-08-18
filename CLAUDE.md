@@ -15,12 +15,33 @@ part of what's being evaluated — prefer a documented, defensible simplificatio
 - STT: Deepgram (streaming, built-in endpointing signals)
 - LLM: Claude Haiku 4.5 via Anthropic API (fast first-token latency)
 - TTS: ElevenLabs (streaming synthesis, clean mid-stream cutoff)
-- Deploy target: Fly.io (handles long-lived WebSocket connections; free HTTPS)
+- Deploy target: **Google Cloud Run** (switched from an earlier Fly.io plan — see below).
+  **Deployed and verified**: https://voice-agent-768895558000.us-central1.run.app — `/health` 200,
+  static assets serve with correct content-types, `/ws` completes a real WebSocket handshake
+  (checked with `curl --http1.1`; plain `curl` defaults to HTTP/2 via ALPN and silently doesn't
+  attempt the classic upgrade at all, which looks like a WS failure but isn't one — it just serves
+  `index.html` with a 200, no error). Supports WebSocket upgrades over HTTP/1.1, listens on `$PORT`
+  the same way the server already expects, scales to zero like Fly's `min_machines_running = 0`
+  did. `Dockerfile`/`.dockerignore` at the repo root; `packages/server/src/staticFiles.ts` serves
+  the built web SPA from the same origin/port as the WS endpoint (one service, one HTTPS URL, no
+  cross-origin mic-permission complications). Real difference from Fly worth remembering: Cloud Run
+  caps request/connection duration (currently up to 60 minutes, configurable) rather than being
+  unbounded — plenty for a voice session, just not the same guarantee as an always-on VM.
+  **Real gotcha, found via an actual failed first deploy, not anticipated in advance**:
+  `--set-secrets` referencing a Secret Manager secret does not automatically grant the Cloud Run
+  service's runtime account read access to it. The first deploy attempt built the image
+  successfully, then failed at the "Creating Revision" step with a permission-denied error per
+  secret — `roles/secretmanager.secretAccessor` has to be explicitly granted to
+  `PROJECT_NUMBER-compute@developer.gserviceaccount.com` (Cloud Run's default runtime service
+  account) on each secret first via `gcloud secrets add-iam-policy-binding`, then the same deploy
+  command succeeds. See README's Deployment section for the actual `gcloud` commands, including
+  this step in the right order.
 
-No provider API keys are configured yet (user has none as of this session). Real adapters are
-code-complete but untested against live providers — every adapter falls back to a fake
-automatically when its key is missing (see `packages/server/src/config.ts`), so the system always
-runs end-to-end even with zero keys configured.
+Provider API keys are configured and real adapters have been extensively live-tested this session
+(not just smoke-tested) — see the `packages/web`/`packages/server` sections below for the specific
+bugs found and fixed that way. Every adapter still falls back to a fake automatically when its key
+is missing (see `packages/server/src/config.ts`), so the system still runs end-to-end with zero
+keys configured if needed (e.g. a fresh clone, or forcing `*_PROVIDER=fake` for a demo).
 
 ## Repo layout
 
@@ -402,25 +423,23 @@ endpointing, and transcript-accuracy bugs were found and fixed this way, not jus
 the `packages/web`/`packages/server` sections above for specifics). Root `README.md` exists with
 architecture, setup, provider config/keys, a stated-and-explained endpointing latency target, and a
 concrete pluggable-swap example (`TTS_PROVIDER=fake npm run dev:server` etc.) per spec item 7.
+**Deployment** is also done — live at https://voice-agent-768895558000.us-central1.run.app on
+Google Cloud Run (see the stack-decisions entry above for what was verified and the Secret Manager
+IAM gotcha hit along the way).
 
 **Not started — real risk given the time left, prioritize these:**
 
-1. **Deployment.** Nothing exists yet — no `fly.toml`, no Dockerfile. This is a hard deliverable
-   (spec: "Deployed URL with the voice demo working end to end over HTTPS, including microphone
-   permission handling"). Get this working early; HTTPS + mic-permission issues are exactly the
-   kind of thing that eats a full day if discovered late.
-2. **GitHub Codespaces support.** Spec explicitly requires the project to run there; no
+1. **GitHub Codespaces support.** Spec explicitly requires the project to run there; no
    `.devcontainer` config exists. Verify it works as-is first (may need nothing beyond Node version
    pinning) before building config from scratch.
-3. **Mobile browser testing over the deployed HTTPS URL** — mic permission flow specifically,
-   entirely unverified so far. Needs the deployment above to test against real HTTPS, not just
-   `localhost`.
-4. **Decide + implement the resume-truncation fix** (see "Known gap" below) — or explicitly decide
+2. **Mobile browser testing over the deployed HTTPS URL** — mic permission flow specifically,
+   entirely unverified so far. The deployment above makes this testable now.
+3. **Decide + implement the resume-truncation fix** (see "Known gap" below) — or explicitly decide
    to ship without it and document why. Still leaning toward the simplify option (never abort
    `pullDialog` on interrupt) per that section's reasoning.
-5. **Record the two-part demo** (15-30 min: working system, then architectural walkthrough) —
-   needs the deployment done first so it's demoing the real thing, not localhost.
-6. **Measure and state real barge-in latency numbers** in the README now that real providers are
+4. **Record the two-part demo** (15-30 min: working system, then architectural walkthrough) — the
+   deployment is done, so this can demo the real thing, not localhost.
+5. **Measure and state real barge-in latency numbers** in the README now that real providers are
    live-tested — the "Latency target" section still says "not yet measured... no keys configured."
    Spec explicitly asks to "state your latency targets... and show you meet them."
 

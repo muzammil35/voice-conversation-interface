@@ -5,6 +5,7 @@ import { createPipeline } from "./config";
 import { audioStreamFromWs } from "./audioStreamFromWs";
 import { WsBridgeOutput } from "./wsBridgeOutput";
 import { parseClientMessage } from "./wireProtocol";
+import { serveStatic } from "./staticFiles";
 
 const PORT = Number(process.env.PORT ?? 8080);
 
@@ -14,6 +15,10 @@ const httpServer = createServer((req, res) => {
     res.end("ok");
     return;
   }
+  // Only GET/HEAD ever reach here for real page/asset loads; anything else
+  // (and any path with no matching file/build present) falls through to
+  // the 404 below rather than serving index.html for e.g. a stray POST.
+  if ((req.method === "GET" || req.method === "HEAD") && serveStatic(req, res)) return;
   res.writeHead(404);
   res.end();
 });

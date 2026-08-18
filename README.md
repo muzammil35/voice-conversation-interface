@@ -216,8 +216,88 @@ update this section with the actual steps once verified.)*
 
 ## Deployment
 
-Target: Fly.io (long-lived WebSocket support, free HTTPS). *(TODO: not yet deployed — see
-`CLAUDE.md` next steps.)*
+**Live demo: https://voice-agent-768895558000.us-central1.run.app**
+
+Target: **Google Cloud Run** (switched from an earlier Fly.io plan — see `CLAUDE.md`'s stack
+decisions for why). One Cloud Run service serves both the WS/API server and the built static web
+app from a single origin — see `packages/server/src/staticFiles.ts` — so there's one HTTPS URL and
+no cross-origin mic-permission complications. `Dockerfile` and `.dockerignore` are at the repo root;
+Cloud Run builds directly from the Dockerfile via Cloud Build, no separate registry push step.
+
+```bash
+# One-time: install the CLI, log in, and pick a project (interactive — run
+# this yourself). See https://cloud.google.com/sdk/docs/install if you don't
+# have gcloud yet.
+gcloud auth login
+gcloud config set project YOUR_PROJECT_ID
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com
+
+# Secrets — never baked into the image or committed. Only the actual keys go
+# through Secret Manager; ELEVENLABS_VOICE_ID isn't sensitive, so it's just a
+# plain env var below. Same three optional keys as packages/server/.env (see
+# "Provider keys" above); anything left unset still runs, falling back to
+# the matching fake.
+printf '%s' "$DEEPGRAM_API_KEY"   | gcloud secrets create DEEPGRAM_API_KEY   --data-file=-
+printf '%s' "$ANTHROPIC_API_KEY"  | gcloud secrets create ANTHROPIC_API_KEY  --data-file=-
+printf '%s' "$ELEVENLABS_API_KEY" | gcloud secrets create ELEVENLABS_API_KEY --data-file=-
+
+# Required, and easy to miss: granting a secret's existence via
+# --set-secrets below does NOT grant read access — confirmed by an actual
+# failed first deploy attempt, not just docs. Cloud Run's default runtime
+# service account is PROJECT_NUMBER-compute@developer.gserviceaccount.com
+# (get PROJECT_NUMBER via `gcloud projects describe YOUR_PROJECT_ID
+# --format="value(projectNumber)"`, or read it out of the permission-denied
+# error a deploy without this step produces). Without this, deploy fails at
+# the "Creating Revision" step with a Secret Manager permission-denied error
+# per secret, after the image has already built successfully — so the
+# failure looks like it's further along than it is.
+SA="PROJECT_NUMBER-compute@developer.gserviceaccount.com"
+for SECRET in DEEPGRAM_API_KEY ANTHROPIC_API_KEY ELEVENLABS_API_KEY; do
+  gcloud secrets add-iam-policy-binding "$SECRET" \
+    --member="serviceAccount:$SA" \
+    --role="roles/secretmanager.secretAccessor"
+done
+
+# From the repo root. Builds the Dockerfile with Cloud Build and deploys in
+# one step. --allow-unauthenticated: this is a public demo, Cloud Run
+# services require auth by default otherwise. --timeout=3600: Cloud Run's
+# max request duration (60 min) — a voice session is one long-lived request
+# for as long as the WS stays open, so this should be as generous as Cloud
+# Run allows, not its much shorter default. --cpu-boost and
+# --no-cpu-throttling: barge-in latency is the thing evaluated hardest here,
+# and Cloud Run throttles CPU between request "activity" by default, which
+# is a bad fit for a WS connection doing real-time audio work — this trades
+# some cost for not risking that showing up as jittery barge-in timing.
+gcloud run deploy voice-agent \
+  --source . \
+  --region=us-central1 \
+  --allow-unauthenticated \
+  --timeout=3600 \
+  --cpu-boost \
+  --no-cpu-throttling \
+  --set-secrets=DEEPGRAM_API_KEY=DEEPGRAM_API_KEY:latest,ANTHROPIC_API_KEY=ANTHROPIC_API_KEY:latest,ELEVENLABS_API_KEY=ELEVENLABS_API_KEY:latest \
+  --set-env-vars=ELEVENLABS_VOICE_ID=...
+```
+
+Verified against the actual deployed service, not just curl'd optimistically: `/health` returns 200,
+`/` and static assets (worklets, the VAD ONNX model) serve with correct content-types, and `/ws`
+completes a real WebSocket handshake — `curl`'s HTTPS default negotiates HTTP/2 via ALPN, which
+doesn't do the classic `Connection: Upgrade` handshake at all (no error, just an ordinary 200 with
+`index.html`, which looks like a WS failure but isn't one) — force `--http1.1` to check this for
+real, matching what a browser's native `WebSocket` actually does.
+
+Cloud Run scales to zero by default (no idle cost for a low-traffic demo, same idea as Fly's
+`min_machines_running = 0`) — the trade-off is a cold-start delay on the *first* connection after
+idle. Worth keeping in mind both when giving someone the URL cold and when measuring the latency
+numbers stated above: warm the instance with one throwaway connection first, or those numbers will
+include Cloud Run's cold-start time, not just this app's actual pipeline latency.
+
+The `/health` endpoint (`packages/server/src/index.ts`) exists for manual checks and as a hook for a
+startup/liveness probe if one gets added later — Cloud Run's own basic deploy doesn't require
+wiring one up the way Fly's `fly.toml` did. `packages/server/src/staticFiles.ts` serves everything
+else — the built SPA with an `index.html` fallback for any unmatched GET path, falling through to a
+plain 404 if `packages/web/dist` doesn't exist, which is expected for local `npm run dev:server`
+without having run the web build.
 
 ## Design decisions and known gaps
 
