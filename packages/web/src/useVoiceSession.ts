@@ -390,17 +390,6 @@ export function useVoiceSession(): VoiceSession {
       },
       onFrameProcessed: (probs) => {
         lastSpeechProbRef.current = probs.isSpeech;
-        // TEMPORARY diagnostic — remove once the failed-barge-in prob data is
-        // captured. Floor at 0.05 to skip pure-silence frames but still show
-        // anything Silero registered at all, even well below
-        // positiveSpeechThreshold, so we can tell "never classified as
-        // speech" apart from "classified but too briefly/faintly."
-        if (probs.isSpeech > 0.05) {
-          console.log(
-            `[vad-debug] t=${performance.now().toFixed(1)}ms prob=${probs.isSpeech.toFixed(3)} ` +
-              `bridgeState=${stateRef.current} isPlaying=${isPlayingRef.current}`,
-          );
-        }
       },
       // vad-web's own default onSpeechStart/onSpeechEnd callbacks log
       // unconditionally ("VAD | debug > Detected speech start/end", no way
