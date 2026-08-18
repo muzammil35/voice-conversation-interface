@@ -5,3 +5,8 @@ dist/
 *.log
 .DS_Store
 coverage/
+
+# Copied from @ricky0123/vad-web's own node_modules copy by the root
+# postinstall script (scripts/copy-vad-assets.js) — not source, don't commit.
+packages/web/public/vad/silero_vad_v5.onnx
+packages/web/public/vad/vad.worklet.bundle.min.js

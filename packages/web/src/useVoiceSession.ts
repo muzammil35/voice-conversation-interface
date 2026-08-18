@@ -57,9 +57,12 @@ function defaultWsUrl(): string {
 // runs Silero VAD (a small ONNX model, ~15ms/frame on CPU) client-side via
 // onnxruntime-web/WASM, using the browser's existing mic stream and
 // AudioContext (see MicVAD.new() below) rather than opening a second one.
-// Assets live in public/vad/ — copied once from node_modules at integration
-// time (see git history), matching how the existing mic/playback worklets
-// are committed as static files rather than bundled.
+// Assets live in public/vad/ as plain static files, matching how the
+// existing mic/playback worklets are served — but unlike those, these two
+// aren't committed: they're byte-identical to files already shipped inside
+// the @ricky0123/vad-web dependency, so scripts/copy-vad-assets.js (the
+// root package.json's postinstall) copies them out of node_modules on every
+// install instead. See README's Codespaces section for why.
 //
 // This does NOT solve the echo problem on its own: leaked TTS audio is
 // *also* genuinely speech (the assistant's own voice), and a speech

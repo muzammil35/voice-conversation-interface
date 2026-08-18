@@ -259,12 +259,20 @@ Two more real bugs surfaced live-testing this, one of which isn't actually Codes
   the connection just gets rejected. That's what step 4 above fixes.
 - **The Silero VAD model can fail to load with `Failed to load model because protobuf parsing
   failed`** — this one isn't Codespaces-specific, it can hit *any* fresh clone. The model file
-  (`packages/web/public/vad/silero_vad_v5.onnx`) used to be Git-LFS-tracked; if the machine cloning
-  the repo doesn't have Git LFS configured, it gets a ~130-byte LFS pointer file instead of the real
-  ~2.3MB model, and onnxruntime-web tries to parse that text as the ONNX protobuf format. Fixed by
-  dropping LFS for this file and committing the real binary directly — small enough that plain git
-  storage is simply the more robust choice here. If you're on an older clone from before this fix,
-  `git pull` and this should resolve itself.
+  (`packages/web/public/vad/silero_vad_v5.onnx`) was originally Git-LFS-tracked; if the machine
+  cloning the repo doesn't have Git LFS configured, it gets a ~130-byte LFS pointer file instead of
+  the real ~2.3MB model, and onnxruntime-web tries to parse that text as the ONNX protobuf format.
+  A second attempt dropped LFS and committed the real binary directly instead — that sidestepped
+  the LFS trap but bloated the repo with a binary that isn't source. The two VAD asset files
+  (`silero_vad_v5.onnx` + `vad.worklet.bundle.min.js`) are byte-identical to copies already shipped
+  inside the `@ricky0123/vad-web` npm package (a normal `dependencies` entry — see
+  `packages/web/src/useVoiceSession.ts`'s comment on `baseAssetPath`), so neither needs to be
+  fetched from anywhere external at all. `scripts/copy-vad-assets.js`, wired up as the root
+  `package.json`'s `postinstall` script, copies both out of `node_modules/@ricky0123/vad-web/dist/`
+  into `packages/web/public/vad/` after every `npm install`/`npm ci` — local dev, Codespaces
+  (`postCreateCommand: "npm install"` already triggers it, no devcontainer change needed), and the
+  Dockerfile's `RUN npm ci` (verified: it fires there too, before `COPY . .`, and survives because
+  Docker's `COPY` merges rather than replaces). Both files are now gitignored, not committed.
 
 ## Deployment
 
