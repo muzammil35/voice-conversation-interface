@@ -509,6 +509,16 @@ export class Bridge {
   // ---- Errors ------------------------------------------------------------
 
   private handleError(err: unknown): void {
+    // Every pipeline error (STT/LLM/TTS/dialog) funnels through here and was
+    // previously swallowed completely silently — the client saw a "failed"
+    // earcon and nothing else, with zero server-side trace of what actually
+    // broke. Found the hard way: a bad LLM API key produced no visible
+    // signal anywhere (transcription kept working since STT is a separate
+    // pipeline stage; the LLM call just failed and this reset to listening
+    // with no log line to diagnose from). console.error, not a real logger:
+    // this is a PoC and core has no logging abstraction of its own — see
+    // CLAUDE.md.
+    console.error("[bridge] pipeline error:", err);
     if (this.currentTurn) this.currentTurn = null;
     this.pendingResume = null;
     this.clearPauseTimer();
