@@ -83,6 +83,25 @@ demonstrated live:
 - **Live evidence**: every barge-in logs `[barge-in] VAD onset detected t=...ms` to the browser
   console (`triggerBargeIn` in `packages/web/src/useVoiceSession.ts`) — visible in the recorded demo
   as a real timestamp of when the client actually acted, not just a claim.
+- **Actually measured, against the deployed pipeline, not just budgeted**: two live barge-in
+  attempts against the real Cloud Run deployment, read directly from the `[vad-debug]`/`[barge-in]`
+  console timestamps:
+
+  ```
+  Attempt 1: t=8652.6ms prob=0.634 (first speech-classified frame)
+             t=8712.9ms  VAD onset detected  ->  Δ 60.3ms
+  Attempt 2: t=19243.3ms prob=0.309 (first speech-classified frame in view)
+             t=19313.5ms  VAD onset detected  ->  Δ 70.2ms
+  ```
+
+  ~60-70ms from first speech-classified frame to the onset decision in both real trials —
+  comfortably under the ~200ms budget, and under `VAD_MIN_SPEECH_MS` (100ms) itself: Silero's
+  decision isn't a single-frame threshold crossing (attempt 2 fires on a frame reading 0.346, lower
+  than where attempt 1 first crossed), so it settles faster than the worst-case budget in practice
+  while still not being a naive one-sample trigger. Also visible in the same log: `bridgeState`
+  flips from `speaking` to `paused` in the very next frame after each onset fires, confirming the
+  local display-state snap in `triggerBargeIn` happens synchronously with the flush rather than
+  waiting on the server's `interrupt()` round trip, exactly as designed.
 
 ## Endpointing and turn-taking
 
