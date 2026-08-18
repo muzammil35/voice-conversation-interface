@@ -1,0 +1,33 @@
+{
+  "name": "voice-agent",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:1-20-bullseye",
+  "postCreateCommand": "npm install",
+  "forwardPorts": [5173, 8080],
+  "portsAttributes": {
+    "5173": {
+      "label": "Web (open this)",
+      "onAutoForward": "openPreview"
+    },
+    "8080": {
+      "label": "WS/API server",
+      "onAutoForward": "silent"
+    }
+  },
+  // The web app (5173) and WS server (8080) get forwarded to *different*
+  // hostnames in Codespaces (the port is baked into the forwarded domain),
+  // so useVoiceSession.ts's same-origin default for the WS URL would
+  // otherwise point at the web server's own forwarded host, not the actual
+  // WS server — and the local-dev fallback in packages/web/.env.local
+  // (ws://localhost:8080/ws) doesn't apply either, since "localhost" from
+  // the browser's perspective here isn't the Codespace container. Derived
+  // from Codespaces' own documented env vars for exactly this cross-port
+  // case (CODESPACE_NAME + GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN), set
+  // as a plain env var here rather than a code change — Vite already
+  // exposes real process.env.VITE_* values to import.meta.env, and
+  // useVoiceSession.ts already prefers an explicit VITE_WS_URL over its
+  // same-origin default. See README's Codespaces section for the manual
+  // fallback if this substitution doesn't resolve as expected.
+  "remoteEnv": {
+    "VITE_WS_URL": "wss://${containerEnv:CODESPACE_NAME}-8080.${containerEnv:GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}/ws"
+  }
+}

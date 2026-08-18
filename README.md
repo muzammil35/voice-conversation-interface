@@ -211,8 +211,34 @@ each package's section above for what's been manually verified instead.
 
 ### GitHub Codespaces
 
-*(TODO: add a `.devcontainer` config, or confirm the repo runs as-is in a stock Codespace, and
-update this section with the actual steps once verified.)*
+`.devcontainer/devcontainer.json` at the repo root: a stock Node 20 devcontainer image, `npm
+install` on create, and both dev ports (5173 web, 8080 WS/API) forwarded.
+
+1. On the repo's GitHub page: **Code → Codespaces → Create codespace on main**.
+2. Once it opens, `npm install` has already run (via `postCreateCommand`) — run `npm run dev` in
+   the terminal.
+3. The forwarded port 5173 should open a preview automatically (`onAutoForward: openPreview`); mic
+   access needs it opened as a real page, not just the embedded preview panel — use the "Open in
+   Browser" button on that forwarded port, so you get the actual `https://*.app.github.dev` URL
+   (forwarded ports are HTTPS, which mic access requires).
+
+The one real wrinkle here — worth knowing about, not just an implementation detail — is that the
+web app (5173) and the WS/API server (8080) get forwarded to *different* hostnames in Codespaces
+(the port number is baked into the forwarded domain), unlike local dev or the Cloud Run deployment,
+where they're the same origin. `useVoiceSession.ts`'s default WS URL (derived from
+`window.location.host`, correct for those two cases) would otherwise point at the web server's own
+forwarded host instead of the actual WS server, and the local-dev escape hatch
+(`packages/web/.env.local`'s `ws://localhost:8080/ws`) doesn't apply either — "localhost" from the
+browser's perspective there isn't the Codespace container. `devcontainer.json`'s `remoteEnv` derives
+the right forwarded WS URL automatically from Codespaces' own `CODESPACE_NAME` +
+`GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN` env vars, set as a plain `VITE_WS_URL` — no code change
+needed, since `useVoiceSession.ts` already prefers an explicit `VITE_WS_URL` over its same-origin
+default. *(This substitution and the cross-origin-isolation headers' passthrough through
+Codespaces' forwarding proxy — see the Deployment section below for why those headers matter —
+haven't been confirmed against a real, live Codespace yet, just reasoned through against
+Codespaces' documented behavior. If the app loads but never connects, check the forwarded port
+8080's actual URL in the Ports tab and set `packages/web/.env.local`'s `VITE_WS_URL` to it manually
+as a fallback.)*
 
 ## Deployment
 

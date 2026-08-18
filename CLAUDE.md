@@ -425,13 +425,26 @@ architecture, setup, provider config/keys, a stated-and-explained endpointing la
 concrete pluggable-swap example (`TTS_PROVIDER=fake npm run dev:server` etc.) per spec item 7.
 **Deployment** is also done — live at https://voice-agent-768895558000.us-central1.run.app on
 Google Cloud Run (see the stack-decisions entry above for what was verified and the Secret Manager
-IAM gotcha hit along the way).
+IAM gotcha hit along the way, plus the missing-COOP/COEP-headers bug found and fixed right after —
+Silero VAD's shared-memory WASM build silently disabled client-side barge-in in production until
+that redeploy).
+
+**GitHub Codespaces support** — config exists (`.devcontainer/devcontainer.json`) but is **not yet
+verified against a real, live Codespace**, only reasoned through against Codespaces' documented
+behavior; flagging that distinction explicitly rather than calling it done. What it handles: Node 20
+image, `npm install` on create, both dev ports forwarded, and — the one real wrinkle — the web app
+(5173) and WS server (8080) get forwarded to *different* hostnames in Codespaces (unlike local dev
+or the Cloud Run deploy, where they're same-origin), so `useVoiceSession.ts`'s same-origin default
+for the WS URL would otherwise be wrong there; `remoteEnv` derives the correct forwarded WS URL from
+Codespaces' own `CODESPACE_NAME`/`GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN` env vars. Also unverified:
+whether Codespaces' port-forwarding proxy passes through the COOP/COEP headers Silero VAD needs (see
+above) — if barge-in doesn't work in Codespaces specifically but does everywhere else, check that
+first. See README's Codespaces section for the manual `VITE_WS_URL` fallback either way.
 
 **Not started — real risk given the time left, prioritize these:**
 
-1. **GitHub Codespaces support.** Spec explicitly requires the project to run there; no
-   `.devcontainer` config exists. Verify it works as-is first (may need nothing beyond Node version
-   pinning) before building config from scratch.
+1. **Actually open a Codespace and verify the above** — the config is written but nothing about it
+   has been confirmed against the real thing yet.
 2. **Mobile browser testing over the deployed HTTPS URL** — mic permission flow specifically,
    entirely unverified so far. The deployment above makes this testable now.
 3. **Decide + implement the resume-truncation fix** (see "Known gap" below) — or explicitly decide
