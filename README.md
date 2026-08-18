@@ -271,8 +271,19 @@ Two more real bugs surfaced live-testing this, one of which isn't actually Codes
   `package.json`'s `postinstall` script, copies both out of `node_modules/@ricky0123/vad-web/dist/`
   into `packages/web/public/vad/` after every `npm install`/`npm ci` — local dev, Codespaces
   (`postCreateCommand: "npm install"` already triggers it, no devcontainer change needed), and the
-  Dockerfile's `RUN npm ci` (verified: it fires there too, before `COPY . .`, and survives because
-  Docker's `COPY` merges rather than replaces). Both files are now gitignored, not committed.
+  Dockerfile's `RUN npm ci`. Both files are now gitignored, not committed.
+  **Correction, found via an actual failed Cloud Build, not caught by local testing**: the claim
+  that this "just works" in the Dockerfile was wrong — never verified against a real build, only
+  reasoned about. The Dockerfile deliberately copies only `package.json`/lockfiles before `RUN npm
+  ci` (a layer-caching optimization — see the Dockerfile's own comment) and copies the rest of the
+  source, including `scripts/`, afterward via `COPY . .`. Since `npm ci` triggers `postinstall`
+  automatically, it was failing outright with `Cannot find module '/app/scripts/copy-vad-assets.js'`
+  — the script that's supposed to produce the VAD assets didn't exist yet at that point in the
+  build. Fixed by adding `COPY scripts/ scripts/` alongside the lockfile copy, ahead of `RUN npm
+  ci`, preserving the caching intent while giving `postinstall` the one file it actually needs.
+  Verified with a real local `docker build` + `docker run` (not just reasoning) after the fix:
+  `postinstall` copies both VAD files successfully, the image builds through to the final `vite
+  build`, and a running container's `/health` returns 200.
 
 ## Deployment
 

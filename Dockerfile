@@ -17,8 +17,15 @@ FROM node:20-slim
 WORKDIR /app
 
 # Install from lockfiles only first, so this layer caches across
-# source-only changes and doesn't reinstall on every edit.
+# source-only changes and doesn't reinstall on every edit. scripts/ must be
+# copied in too, ahead of everything else: root package.json's postinstall
+# (node scripts/copy-vad-assets.js) fires automatically as part of `npm ci`
+# below, before `COPY . .` on the next line ever runs — without this, `npm
+# ci` fails outright with "Cannot find module '/app/scripts/copy-vad-assets.js'"
+# (found via an actual failed Cloud Build, not caught by local testing,
+# which never exercised this exact two-stage COPY ordering).
 COPY package.json package-lock.json ./
+COPY scripts/ scripts/
 COPY packages/core/package.json packages/core/
 COPY packages/server/package.json packages/server/
 COPY packages/web/package.json packages/web/
