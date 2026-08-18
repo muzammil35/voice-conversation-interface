@@ -10,6 +10,21 @@ import { serveStatic } from "./staticFiles";
 const PORT = Number(process.env.PORT ?? 8080);
 
 const httpServer = createServer((req, res) => {
+  // Silero VAD (packages/web/src/useVoiceSession.ts) loads onnxruntime-web's
+  // "-threaded" WASM build, which declares its WebAssembly.Memory as shared
+  // at compile time — browsers only allow instantiating that at all when
+  // the page is cross-origin isolated, regardless of ort.env.wasm.numThreads
+  // (that setting only controls whether *more* threads get spawned, not
+  // whether the shared-memory import itself is legal to instantiate). Vite's
+  // dev server already sets these (see packages/web/vite.config.ts); this is
+  // the same headers, needed here too since nothing else serves the built
+  // app in production. Missing this doesn't crash the page — Silero's own
+  // init failure is caught and logged, non-fatal — it just silently
+  // disables client-side barge-in detection entirely, which is easy to miss
+  // without testing an actual deploy end-to-end (found exactly that way).
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain" });
     res.end("ok");
