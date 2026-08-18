@@ -394,20 +394,39 @@ Two fixes discussed, not yet decided/built:
 User explicitly deprioritized this to get end-to-end working first (this session). Revisit once
 the core loop is deployed and demoed — still leaning toward option 2 (simplify) if picked back up.
 
-## Next steps (in rough order)
+## Next steps (in rough order) — ~3 days left as of 2026-08-17
 
-1. Get real provider keys into `packages/server/.env`, smoke-test each adapter individually
-   (Deepgram, Claude, ElevenLabs), then the full real pipeline end to end.
-2. Verify barge-in latency and correctness through an actual browser mic against real providers
-   (the no-keys fake fallback can't exercise this — see packages/web section above).
-3. Test in a mobile browser over HTTPS (mic permission flow specifically).
-4. Decide + implement the resume-truncation fix (see "Known gap") — or explicitly decide to ship
-   without it and document why.
-5. Deploy to Fly.io, confirm HTTPS + mic permissions work there too.
-6. Record the two-part demo (working system, then architectural walkthrough) per the assignment.
-7. Root `README.md`: architecture, provider config/keys, measured latency vs. stated targets, how
-   to run tests, Codespaces support. (A first pass may already exist by the time you read this —
-   check before rewriting.)
+**Done** (stale items from an earlier pass of this list, kept here so the history of what got
+verified isn't lost): real provider keys are configured and extensively live-tested — barge-in,
+endpointing, and transcript-accuracy bugs were found and fixed this way, not just smoke-tested (see
+the `packages/web`/`packages/server` sections above for specifics). Root `README.md` exists with
+architecture, setup, provider config/keys, a stated-and-explained endpointing latency target, and a
+concrete pluggable-swap example (`TTS_PROVIDER=fake npm run dev:server` etc.) per spec item 7.
+
+**Not started — real risk given the time left, prioritize these:**
+
+1. **Deployment.** Nothing exists yet — no `fly.toml`, no Dockerfile. This is a hard deliverable
+   (spec: "Deployed URL with the voice demo working end to end over HTTPS, including microphone
+   permission handling"). Get this working early; HTTPS + mic-permission issues are exactly the
+   kind of thing that eats a full day if discovered late.
+2. **GitHub Codespaces support.** Spec explicitly requires the project to run there; no
+   `.devcontainer` config exists. Verify it works as-is first (may need nothing beyond Node version
+   pinning) before building config from scratch.
+3. **Mobile browser testing over the deployed HTTPS URL** — mic permission flow specifically,
+   entirely unverified so far. Needs the deployment above to test against real HTTPS, not just
+   `localhost`.
+4. **Decide + implement the resume-truncation fix** (see "Known gap" below) — or explicitly decide
+   to ship without it and document why. Still leaning toward the simplify option (never abort
+   `pullDialog` on interrupt) per that section's reasoning.
+5. **Record the two-part demo** (15-30 min: working system, then architectural walkthrough) —
+   needs the deployment done first so it's demoing the real thing, not localhost.
+6. **Measure and state real barge-in latency numbers** in the README now that real providers are
+   live-tested — the "Latency target" section still says "not yet measured... no keys configured."
+   Spec explicitly asks to "state your latency targets... and show you meet them."
+
+**Housekeeping:** commit early and often from here on — this session's work went uncommitted for
+its entire duration before being caught and split into 4 commits at the end; don't let that happen
+again with 3 days of runway left.
 
 ## Working style notes for this project
 
