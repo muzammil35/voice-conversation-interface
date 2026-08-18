@@ -142,29 +142,6 @@ describe("barge-in", () => {
     expect(bridge.getState()).toBe("listening");
   });
 
-  it("discards the held remainder on 'never mind', abandoning the old reply for good", async () => {
-    const stt = new FakeStt([
-      { text: "tell me a story", final: true },
-      { text: "never mind", final: true, delayMs: 150 },
-    ]);
-    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
-    const tts = new FakeTts({ chunkCount: 3, delayMs: 20 });
-    const output = new RecordingOutput();
-    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
-
-    void bridge.start(emptyAudioStream());
-    await waitUntil(() => bridge.getState() === "speaking");
-    bridge.interrupt();
-    await waitUntil(() => bridge.getState() === "paused");
-
-    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
-
-    expect(llm.calls.length).toBe(1); // cancel never re-asks the LLM
-    const spoken = tts.calls.join(" ");
-    expect(spoken).not.toContain("Second sentence here."); // remainder discarded, never spoken
-    expect(spoken).not.toContain("Third sentence here.");
-  });
-
   it("stays speaking long enough for a genuine mid-reply interrupt to be caught, even against a TTS provider that streams with no artificial delay", async () => {
     // Regression test for a real bug found via live testing (see CLAUDE.md):
     // real providers (e.g. ElevenLabs' flash model) stream bytes as fast as
@@ -194,6 +171,179 @@ describe("barge-in", () => {
 
     await waitUntil(() => bridge.getState() === "paused", { timeoutMs: 1000 });
     expect(bridge.getState()).toBe("paused"); // not "listening" -- the turn was still genuinely live
+  });
+
+  it("does NOT swallow a genuine one-word answer like 'yes' -- it still fires a fresh turn", async () => {
+    // Regression test: a first attempt at the filler-swallowing behavior
+    // below used a word-count heuristic instead of an exact filler-word
+    // allowlist, and that trapped genuine one-word answers ("yes"/"no") in
+    // "paused" forever with no feedback and no escape -- repeating the
+    // answer just got swallowed again every time, since it was always under
+    // the word-count floor. An exact allowlist doesn't have this failure
+    // mode: "yes" isn't a filler word, so it reaches the fresh-turn fallback
+    // exactly like any other real utterance.
+    const stt = new FakeStt([
+      { text: "do you want fries with that", final: true },
+      { text: "yes", final: true, delayMs: 150 },
+    ]);
+    const llm = new FakeLlm({ chunks: ["Sure thing."] });
+    const tts = new FakeTts({ chunkCount: 1, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => llm.calls.length === 2, { timeoutMs: 2000 });
+    expect(llm.calls.length).toBe(2); // "yes" itself reached the LLM as a fresh turn
+    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+  });
+
+  it("swallows a low-signal utterance ('blaaah') after a pause instead of firing a fresh turn", async () => {
+    const stt = new FakeStt([
+      { text: "tell me a story", final: true },
+      { text: "blaaah", final: true, delayMs: 150 },
+    ]);
+    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
+    const tts = new FakeTts({ chunkCount: 3, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => output.transcript.some((d) => d.speaker === "user" && d.text === "blaaah"));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(bridge.getState()).toBe("paused"); // stayed paused, not treated as a new question
+    expect(llm.calls.length).toBe(1);
+  });
+
+  it("auto-resumes even when no STT event ever arrives after a pause (real non-lexical noise Deepgram never transcribes)", async () => {
+    // Regression test for a real bug found via live testing: barging in with
+    // genuine non-lexical noise sometimes produces *no* transcript event at
+    // all -- not even an interim one -- because the STT provider doesn't
+    // recognize it as speech-like enough to transcribe anything. Since
+    // resolvePause/isPureFiller only ever run in reaction to an event
+    // arriving, the swallow-then-timeout mechanism alone can't help here --
+    // the auto-resume timer must be armed directly on entering "paused"
+    // (resolveInterrupt), independent of whether any utterance ever follows.
+    // This FakeStt script has no event after the initial reply-triggering
+    // one, ever -- simulating a live connection that just goes silent.
+    const stt = new FakeStt([{ text: "tell me a story", final: true }]);
+    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
+    const tts = new FakeTts({ chunkCount: 3, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({
+      stt,
+      tts,
+      dialog: new StubDialog(llm),
+      output,
+      options: { pausedAutoResumeTimeoutMs: 50 },
+    });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+    expect(llm.calls.length).toBe(1); // resumed on its own, never asked the LLM again
+    const spoken = tts.calls.join(" ");
+    expect(spoken).toContain("Second sentence here.");
+    expect(spoken).toContain("Third sentence here.");
+  });
+
+  it("auto-resumes the interrupted reply after a filler-only utterance and a timeout, if nothing else is said", async () => {
+    // Staying paused forever after swallowing filler was worse UX than just
+    // continuing -- silence after noise usually means the user didn't
+    // actually mean to interrupt. pausedAutoResumeTimeoutMs overridden short
+    // here purely so the test doesn't need to wait out the 1500ms default.
+    // "blaaah"'s delayMs (20ms) is deliberately well under the timeout
+    // (150ms): the timer is now also armed the instant "paused" is entered
+    // (not only on a filler swallow -- see resolveInterrupt), so "blaaah"
+    // must arrive and reset it before that pause-entry firing would occur,
+    // or this test would be asserting against the wrong timer.
+    const stt = new FakeStt([
+      { text: "tell me a story", final: true },
+      { text: "blaaah", final: true, delayMs: 20 },
+    ]);
+    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
+    const tts = new FakeTts({ chunkCount: 3, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({
+      stt,
+      tts,
+      dialog: new StubDialog(llm),
+      output,
+      options: { pausedAutoResumeTimeoutMs: 150 },
+    });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => output.transcript.some((d) => d.speaker === "user" && d.text === "blaaah"));
+    expect(bridge.getState()).toBe("paused"); // no immediate resume -- still within the timeout window
+
+    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+    expect(llm.calls.length).toBe(1); // resumed on its own, never asked the LLM again
+    const spoken = tts.calls.join(" ");
+    expect(spoken).toContain("Second sentence here.");
+    expect(spoken).toContain("Third sentence here.");
+  });
+
+  it("keeps the held remainder resumable after a low-signal utterance is swallowed", async () => {
+    const stt = new FakeStt([
+      { text: "tell me a story", final: true },
+      { text: "um", final: true, delayMs: 150 },
+      { text: "keep going", final: true, delayMs: 150 },
+    ]);
+    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
+    const tts = new FakeTts({ chunkCount: 3, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => output.transcript.some((d) => d.speaker === "user" && d.text === "um"));
+    expect(bridge.getState()).toBe("paused"); // "um" didn't discard pendingResume
+
+    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+    expect(llm.calls.length).toBe(1); // never re-asked, not even for "um"
+    const spoken = tts.calls.join(" ");
+    expect(spoken).toContain("Second sentence here.");
+    expect(spoken).toContain("Third sentence here.");
+  });
+
+  it("discards the held remainder on 'never mind', abandoning the old reply for good", async () => {
+    const stt = new FakeStt([
+      { text: "tell me a story", final: true },
+      { text: "never mind", final: true, delayMs: 150 },
+    ]);
+    const llm = new FakeLlm({ chunks: ["First sentence here. Second sentence here. Third sentence here."] });
+    const tts = new FakeTts({ chunkCount: 3, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+
+    expect(llm.calls.length).toBe(1); // cancel never re-asks the LLM
+    const spoken = tts.calls.join(" ");
+    expect(spoken).not.toContain("Second sentence here."); // remainder discarded, never spoken
+    expect(spoken).not.toContain("Third sentence here.");
   });
 
   it("treats a non-resume utterance after interruption as a fresh turn, abandoning the old reply", async () => {

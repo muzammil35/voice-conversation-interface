@@ -124,7 +124,61 @@ deployment.
     entirely": `pausePhrases` ("hold on", "wait", ...) is checked first and is a silent no-op —
     stays `paused`, doesn't touch `pendingResume`, never reaches the dialog/LLM. `resumePhrases`
     replays `pendingResume` without re-calling the LLM. `cancelPhrases` discards it and returns to
-    `listening`. Anything else falls through to a fresh turn via `processNewTurn`.
+    `listening`. Anything else, *unless* `isPureFiller` below catches it, falls through to a fresh
+    turn via `processNewTurn`.
+  - `fillerWords`/`isPureFiller`: found via live testing that a barge-in landing on non-speech noise
+    ("blaaah", a stray sound VAD picked up as speech onset) got transcribed as *something* by
+    Deepgram, matched none of the three phrase lists, and — since the old fallback was unconditional
+    — got sent to the LLM as a real question, producing an awkward "sorry, could you clarify?" reply
+    to gibberish. **First fix attempt used a word-count floor** (below N words, treat as noise) —
+    checked only after all three phrase-list checks, so single-word phrases like "stop"/"continue"
+    weren't shadowed. That fix had to be reverted immediately: it also swallowed genuine one-word
+    answers like "yes"/"no" with no feedback and no escape — repeating the answer just got swallowed
+    again every time, trapping the user in `paused` indefinitely, which is a strictly worse failure
+    mode than the one it fixed (an occasional confused-but-recoverable LLM reply to gibberish).
+    Replaced with `isPureFiller`: an exact-word allowlist (`fillerWords` — "um", "uh", "hmm", "huh",
+    "blah", ...) checked in the same position (after all three phrase lists, before the fresh-turn
+    fallback) — the utterance is swallowed only if *every* word in it is a filler word. A real word
+    anywhere in the utterance, including a bare "yes", fails that check and reaches `processNewTurn`
+    normally, so this can't trap a genuine short reply the way the length heuristic did. Still not a
+    real classifier — the fixed `STT` interface (`{text, final}`) exposes no confidence score, so
+    noise that happens to get transcribed as a real word (rather than one of the listed filler
+    tokens) still slips through to a fresh turn — but the failure direction is deliberately the safe
+    one: worst case is an occasional odd LLM reply, never a silent permanent trap on a real answer.
+    An LLM-based classifier would close that remaining gap but adds latency to exactly the
+    highest-weighted evaluation path (barge-in/turn-taking); not implemented, since noise-as-barge-in
+    isn't a required success criterion.
+  - `pausedAutoResumeTimeoutMs` (originally `fillerResumeTimeoutMs` — renamed, see below): even with
+    the fix above, swallowing filler still meant staying `paused` indefinitely if the user said
+    nothing further — narrower than the length-heuristic trap (only genuine noise words hit it, not
+    real answers) but the same underlying failure shape, flagged directly as bad UX: "stopping
+    forever on gibberish does not seem like the most user-friendly way to handle." First version
+    fixed only the reactive half: arm a timer (default 1500ms) when `isPureFiller` swallows an
+    utterance; if nothing else is said before it fires, `resolvePause`'s own resume path
+    (`resumeTurn`) runs automatically. Any subsequent utterance — filler, a phrase-list match, or a
+    fresh question — clears the timer at `resolvePause`'s entry point before doing anything else, so
+    an explicit "hold on" said within the window correctly overrides the timeout back to an
+    indefinite wait rather than racing it.
+    **Still not enough — confirmed live immediately after**: barging in with genuine non-lexical
+    noise still paused forever, *and the noise never showed in the transcript either*. Root cause:
+    real noise (a mumble, a stray sound) often doesn't get transcribed by Deepgram as anything at
+    all — not even an interim result — if it's not speech-like enough. `onTranscriptDelta` only ever
+    fires for events the STT adapter actually emits, so no event means nothing shown, full stop
+    (an inherent limit of relying on the STT interface's output, not something fixable in the
+    bridge). But more importantly, `isPureFiller`'s swallow-then-timeout only ever runs *in reaction
+    to* an utterance arriving via `resolvePause` — if no utterance ever arrives, `resolvePause` never
+    runs, and the timer added above never gets armed at all. **Renamed and generalized**: the timer
+    (now `pausedAutoResumeTimer`, armed by `armPausedAutoResumeTimer`) is armed the moment `paused`
+    is first entered, directly in `resolveInterrupt` — not only reactively inside `resolvePause` —
+    so total silence times out too. It's also now reset on *every* STT event received while paused,
+    including non-final/interim ones (`runSttLoop`), not just on a filler-utterance swallow, so
+    someone still actively (if unintelligibly) talking doesn't get cut off mid-mumble — only genuine
+    silence for the full window triggers the auto-resume. Verified via a dedicated regression test
+    using a `FakeStt` script with no event at all after the interrupted turn, confirmed to hang
+    (times out waiting for `listening`) against only the first (reactive-only) fix and pass with the
+    full one. `handleError` also clears this timer for cleanliness, though the timeout callback's own
+    `state === "paused"` guard already makes a stale firing after an error reset a safe no-op even
+    without that.
   - `interruptedWithNothingToResume`: a real bug found via manual testing with live providers (not
     caught by the fake-based tests, since fakes are effectively instant). Generation/transport
     routinely outruns real-time playback (see "Known gap" below), so the bridge can finish an

@@ -24,6 +24,46 @@ export interface BridgeOptions {
    * 16kHz (duplicated across packages/server and packages/web rather than
    * imported — see CLAUDE.md). */
   audioSampleRateHz?: number;
+  /** Non-lexical filler words that, if the *entire* paused-state utterance
+   * consists of nothing but these, get swallowed as a command — not sent to
+   * the LLM as a fresh question — instead of falling through to a fresh
+   * turn. Deliberately an exact-word allowlist, not a word-count/length
+   * heuristic: a length-based cutoff was tried first and had to be
+   * reverted — it also swallowed genuine one-word answers like "yes"/"no"
+   * with no feedback and no escape (repeating them just got swallowed
+   * again, trapping the user in `paused` indefinitely). Matching against
+   * real filler tokens instead means any actual word — including a
+   * one-word answer — still reaches the fresh-turn fallback normally; only
+   * true noise ("um", "blaaah", a stray sound VAD picked up as speech onset)
+   * gets caught. Not a precise classifier — the fixed STT interface exposes
+   * no confidence score, and this can't catch noise that happens to get
+   * transcribed as a real word — but unlike the length heuristic, it can't
+   * trap a genuine short reply either. See pausedAutoResumeTimeoutMs for what
+   * happens after the swallow. */
+  fillerWords?: string[];
+  /** How long (ms) of no STT activity while `paused` before automatically
+   * resuming the interrupted reply, if nothing meaningful was said in the
+   * meantime. Covers two distinct cases: (1) a pure-filler utterance was
+   * swallowed (see fillerWords) and nothing followed it, and (2) no
+   * transcript event ever arrived at all — real non-lexical noise (a
+   * mumble, a stray sound) that Deepgram doesn't recognize as speech-like
+   * enough to transcribe as *anything*, not even an interim result. Case 2
+   * is why this timer is armed the moment `paused` is entered
+   * (`resolveInterrupt`), not only inside `resolvePause` — waiting for an
+   * utterance to react to doesn't work when no utterance ever comes.
+   * Reset on every STT event received while `paused` (`runSttLoop`), so
+   * ongoing activity (even unintelligible activity) keeps extending the
+   * window rather than cutting someone off mid-mumble; an explicit "hold
+   * on" cancels it outright for an indefinite wait, since that's a
+   * deliberate request rather than ambiguous silence. Staying `paused`
+   * forever used to be the behavior for both cases — worse UX than just
+   * continuing, since prolonged silence after an interrupt most likely
+   * means the user didn't actually mean to (or couldn't) follow up. Note
+   * this can't make noise the STT provider never transcribed *appear* in
+   * the transcript — `onTranscriptDelta` only ever fires for events the STT
+   * adapter actually emits — it only prevents the bridge from hanging on
+   * that silence forever. */
+  pausedAutoResumeTimeoutMs?: number;
 }
 
 const DEFAULT_OPTIONS: Required<BridgeOptions> = {
@@ -32,6 +72,8 @@ const DEFAULT_OPTIONS: Required<BridgeOptions> = {
   cancelPhrases: ["cancel", "never mind", "nevermind", "stop", "forget it"],
   pausePhrases: ["hold on", "hold up", "wait", "one sec", "one second", "give me a second"],
   audioSampleRateHz: 16000,
+  fillerWords: ["um", "umm", "uh", "uhh", "hmm", "hm", "mm", "mmm", "erm", "huh", "blah", "blaaah"],
+  pausedAutoResumeTimeoutMs: 1500,
 };
 
 export interface BridgeDeps {
@@ -64,6 +106,14 @@ export class Bridge {
   private currentTurn: Turn | null = null;
   private pendingResume: PendingResume | null = null;
   private pauseTimer: ReturnType<typeof setTimeout> | undefined;
+  // Armed the moment `paused` is entered (resolveInterrupt) and reset on
+  // every STT event received while paused (runSttLoop) or filler swallow
+  // (resolvePause/isPureFiller) — gives a bounded window of inactivity
+  // before just continuing the interrupted reply on its own, covering both
+  // "swallowed filler, then silence" and "no transcript event ever arrived
+  // at all". See pausedAutoResumeTimeoutMs's doc comment for the full
+  // reasoning and why staying paused indefinitely was reverted.
+  private pausedAutoResumeTimer: ReturnType<typeof setTimeout> | undefined;
   // Set whenever interrupt() fires but there turns out to be nothing left
   // to actually pause — see interrupt() and resolveInterrupt() for the two
   // cases. This happens because generation/transport frequently outruns
@@ -124,6 +174,10 @@ export class Bridge {
       for await (const event of this.stt.transcribeStream(audio)) {
         this.clearPauseTimer();
         this.output.onTranscriptDelta({ speaker: "user", text: event.text, final: event.final });
+        // Any STT activity at all while paused (even an interim result that
+        // never finalizes) counts as "still going" and pushes the
+        // auto-resume window back out — see pausedAutoResumeTimeoutMs.
+        if (this.state === "paused") this.armPausedAutoResumeTimer();
 
         if (event.final) {
           this.handleUserUtterance(event.text);
@@ -208,6 +262,11 @@ export class Bridge {
   }
 
   private resolvePause(text: string): void {
+    // Any utterance while paused supersedes a previously-armed auto-resume
+    // (e.g. filler, then "hold on" — the explicit request to keep waiting
+    // should cancel the timeout, not race it); re-armed below only if this
+    // utterance is itself filler.
+    this.clearPausedAutoResumeTimer();
     const normalized = text.trim().toLowerCase();
 
     if (this.matches(normalized, this.options.pausePhrases)) {
@@ -219,14 +278,63 @@ export class Bridge {
     }
 
     const pending = this.pendingResume;
-    this.pendingResume = null;
 
+    // Phrase-list checks run before the filler check below, deliberately:
+    // several of these are single words ("stop", "continue"), and must not
+    // get shadowed by isPureFiller treating them as noise.
     if (pending && this.matches(normalized, this.options.resumePhrases)) {
+      this.pendingResume = null;
       void this.resumeTurn(pending.sentences);
-    } else if (this.matches(normalized, this.options.cancelPhrases)) {
+      return;
+    }
+    if (this.matches(normalized, this.options.cancelPhrases)) {
+      this.pendingResume = null;
       this.setState("listening");
-    } else {
-      void this.processNewTurn(text);
+      return;
+    }
+
+    if (this.isPureFiller(normalized)) {
+      // See fillerWords's doc comment — non-lexical noise, not a deliberate
+      // new question. pendingResume is deliberately left untouched, exactly
+      // like the pausePhrases branch above, so a later legitimate
+      // resume/cancel/question still works — but unlike pausePhrases, this
+      // isn't an indefinite wait: arm a bounded auto-resume (see
+      // pausedAutoResumeTimeoutMs) so noise alone can't strand the reply
+      // forever if nothing else follows.
+      this.armPausedAutoResumeTimer();
+      return;
+    }
+
+    this.pendingResume = null;
+    void this.processNewTurn(text);
+  }
+
+  private isPureFiller(text: string): boolean {
+    const words = text.split(/\s+/).filter((w) => w.length > 0);
+    if (words.length === 0) return true; // e.g. an empty transcript from a stray VAD trigger
+    return words.every((w) => this.options.fillerWords.includes(w));
+  }
+
+  private armPausedAutoResumeTimer(): void {
+    this.clearPausedAutoResumeTimer();
+    this.pausedAutoResumeTimer = setTimeout(() => {
+      this.pausedAutoResumeTimer = undefined;
+      const pending = this.pendingResume;
+      // Guard against anything that happened during the wait (a real
+      // resolvePause call already clears this timer at entry, so reaching
+      // here means nothing else was said — but re-check state/pendingResume
+      // anyway rather than assuming, in case an error reset both mid-wait).
+      if (this.state === "paused" && pending) {
+        this.pendingResume = null;
+        void this.resumeTurn(pending.sentences);
+      }
+    }, this.options.pausedAutoResumeTimeoutMs);
+  }
+
+  private clearPausedAutoResumeTimer(): void {
+    if (this.pausedAutoResumeTimer) {
+      clearTimeout(this.pausedAutoResumeTimer);
+      this.pausedAutoResumeTimer = undefined;
     }
   }
 
@@ -376,6 +484,13 @@ export class Bridge {
       if (remainder.length > 0) {
         this.pendingResume = { sentences: remainder };
         this.setState("paused");
+        // Armed here, not only on a filler swallow inside resolvePause,
+        // because the barge-in speech that triggered this interrupt() might
+        // never produce any STT event at all (real non-lexical noise —
+        // Deepgram doesn't always transcribe a mumble as anything). Waiting
+        // for an utterance to react to doesn't work if no utterance ever
+        // arrives; see pausedAutoResumeTimeoutMs.
+        this.armPausedAutoResumeTimer();
       } else {
         // Nothing left to hold onto — e.g. the interrupt landed right as
         // the last sentence finished. Same "nothing to resume" situation
@@ -397,6 +512,7 @@ export class Bridge {
     if (this.currentTurn) this.currentTurn = null;
     this.pendingResume = null;
     this.clearPauseTimer();
+    this.clearPausedAutoResumeTimer();
     this.output.onEarcon("failed");
     this.setState("listening");
   }
