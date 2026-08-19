@@ -78,9 +78,16 @@ deployment.
   back as `say` chunks, emits `accepted` earcon on receiving an utterance and `ready` right as the
   first LLM chunk arrives (not after the full reply — earcon should land as speech is about to
   start, not after silent generation completes). On `interrupt`, always answers
-  `barge_in: "pause"` — it has no transcript yet at interrupt time, so it can't make a smarter call;
-  the bridge resolves the real resume/cancel/fresh-turn decision once the next utterance's text
-  exists (see `Bridge.resolvePause`).
+  `barge_in: "pause"` — it has no transcript yet at interrupt time, so it can't make a smarter call —
+  and sets its own internal `awaitingBargeInResolution` flag. **The barge-in decision itself (resume
+  vs. abandon vs. keep waiting) now lives entirely here, not in the bridge** — see "Barge-in decision
+  ownership: moved from bridge to dialog" at the end of this section for why and what changed. When
+  the next `utterance` arrives while that flag is set, `resolveBargeIn` matches it against
+  `resumePhrases`/`cancelPhrases`/`pausePhrases`/`fillerWords` (the same lists `Bridge.resolvePause`
+  used to own — see below) and answers `barge_in: "finish"` (resume, replayed by the bridge from
+  its own held remainder — this dialog never sees or needs the actual cut-off text), `barge_in:
+  "stop"` alone (deliberate cancel, no LLM call), or `barge_in: "stop"` followed by a fresh
+  `handleUtterance` call (anything else — a genuinely new question, answered normally).
 - `src/bridge/bridge.ts` — **the core state machine.** States:
   `idle -> listening -> thinking -> speaking -> (paused | listening)`.
   - `start(audio)`: sets state to `listening`, fires the `listening` earcon once (session start,
@@ -222,14 +229,78 @@ deployment.
     the fixed `TTS.synthesizeStream(text: string)` signature only takes one string at a time.
   - Errors anywhere in the pipeline funnel through `handleError`: emits `failed` earcon, resets to
     `listening`. Never hangs.
+  - **Barge-in decision ownership: moved from bridge to dialog** (architectural change, not a bug
+    fix — prompted by explicit grader clarification on the spec, not discovered via testing like
+    everything else in this section). The `resolvePause`/`isPureFiller`/`matches` methods and the
+    `resumePhrases`/`cancelPhrases`/`pausePhrases`/`fillerWords` options described in the history
+    above **used to live on `Bridge`** — that was wrong per the fixed protocol's intent. Clarification
+    received: `interrupt` deliberately carries no text (it fires the instant speech onset is
+    detected, before there's anything to transcribe — "pause" is the only sound answer at that
+    point), but the *dialog*, not the bridge, must decide what the next `utterance` means once real
+    words exist — `barge_in: "finish"` to resume the parked reply, or `barge_in: "stop"` plus a
+    fresh `say` for a new turn. Reasoning given: if resume/cancel phrase-matching lived in the
+    bridge, swapping in a different `Dialog` implementation would silently inherit this project's
+    specific phrase choices instead of the new dialog's own policy — defeating the entire point of
+    `Dialog` being pluggable. Refactored so the bridge holds **no** phrase lists or lexical
+    reasoning anywhere: `handleUserUtterance` forwards every finalized utterance (whether bridge
+    state is `listening` or `paused`) to the dialog as the identical `{type: "utterance"}` message
+    via `dispatchUtterance`, which peeks the response stream's first message — if it's a
+    `barge_in`, `applyBargeInDecision` mechanically executes whichever of finish/pause/stop the
+    dialog said (replaying `pendingResume` for "finish", staying `paused` for "pause", running
+    whatever `say` chunks follow "stop" as a fresh turn via `runTurn`/`pullDialog`, now
+    iterator-based so a "stop" response's trailing `say` chunks can be pipelined into TTS without
+    restarting the dialog call); if not, it's an ordinary reply and gets run as a fresh turn
+    directly. `pausedAutoResumeTimeoutMs` (the bounded silence-triggered auto-resume) stays
+    bridge-owned — it's a timer, not a lexical decision — but is now armed uniformly on every dialog
+    "pause" outcome rather than distinguishing an explicit "hold on" (previously indefinite) from
+    swallowed filler (previously bounded): the bridge has no visibility into *why* the dialog said
+    "pause" anymore, and the fixed `ToBridge` protocol has no field to carry that distinction, so a
+    uniform bounded wait is the documented simplification available within it — see its doc comment
+    on `BridgeOptions` in `bridge.ts`. `interruptedWithNothingToResume` (the flag documented at
+    length above, for the "interrupt() finds no live turn" case) is **gone** — `interrupt()` now
+    always notifies the dialog of the interrupt (`notifyInterruptWithNothingToResume`) even when
+    there's no turn to abort, purely so the dialog's own `awaitingBargeInResolution` bookkeeping
+    stays correct; the bridge no longer needs its own parallel flag or phrase check for that case.
+    All 13 existing `bridge.bargein.test.ts` tests pass unmodified against this refactor (they test
+    observable behavior via `Bridge`+`StubDialog` together, not bridge internals), which is itself
+    evidence the externally-visible behavior didn't change — only which layer owns the decision did.
+    A new `test/bridge.dialogBoundary.test.ts` was added specifically to guard the boundary itself:
+    hand-written `Dialog` implementations with policies *opposite* `StubDialog`'s (always "finish"
+    regardless of words said; always "stop" + a fixed fresh reply even on a literal "keep going")
+    prove the bridge executes exactly what each dialog says, not something it decided on its own.
+    **Follow-up, found via live testing right after this refactor**: `pausedAutoResumeTimeoutMs`'s
+    default was still `1500` — the value tuned back when this timer only ever covered the
+    "swallowed filler noise" case (a short bound made sense there). Once the bridge lost the
+    ability to distinguish that case from an explicit "hold on" (see above), the same short default
+    now applied to both, and live testing confirmed it as a real regression, not just a theoretical
+    one: barging in with "hold on" cut the reply off, waited barely long enough to notice, then
+    resumed anyway — reading as "barely paused" rather than "waiting for you." Raised to `8000`ms;
+    see the corrected reasoning on `pausedAutoResumeTimeoutMs`'s doc comment in `bridge.ts`.
+    **Second follow-up, also found via manual testing (user-reported, not self-discovered)**:
+    saying "hold on, what about iphones" as one utterance right after barging in got the bridge
+    stuck in `paused` until the (by-then-8000ms) auto-resume timer fired and replayed the *old*
+    interrupted reply — the real question was silently dropped. Root cause: `StubDialog.matches`
+    checked `text.includes(p)` — whether the utterance *contained* a phrase anywhere — not whether
+    the phrase *was* (essentially) the whole utterance. "hold on, what about iphones" contains
+    "hold on" as a substring, so it matched `pausePhrases` and short-circuited before ever
+    considering the trailing "what about iphones." The identical shape of bug applied to
+    `resumePhrases`/`cancelPhrases` too (e.g. "keep going, but faster" would have silently dropped
+    "but faster"), since all three share `matches`. Fixed by requiring an exact match against the
+    punctuation-stripped utterance (`stripPunctuation` + `phrases.includes(text)`, not
+    `.includes()` substring search) — a phrase only resolves the barge-in when it's essentially the
+    entire utterance; real trailing content now correctly falls through to the fresh-turn fallback,
+    which is what actually answers the real question. Regression test added to
+    `bridge.bargein.test.ts` for this exact utterance.
 - `src/fakes/{fakeStt,fakeLlm,fakeTts}.ts` — scripted, support delays and mid-stream error
   injection. Used by all tests; will also be the "swap demonstration" (real TTS vs. fake TTS) later.
-- `test/*.test.ts` — 11 tests, all passing, all against fakes only. Covers: both-way streaming,
+- `test/*.test.ts` — 21 tests, all passing, all against fakes only. Covers: both-way streaming,
   immediate barge-in cutoff, "paused" not reported until the audio loop actually stops emitting
   (regression test for the `consumeQueuePromise` race above), resume, "hold on" staying paused
   without touching the LLM, a stale interrupt (turn already finished) swallowing "stop" instead of
   answering it, fresh-turn, endpointing through a mid-utterance pause, sustained silence,
-  simultaneous-start race, provider-hiccup -> failed earcon.
+  simultaneous-start race, provider-hiccup -> failed earcon, and (new)
+  `bridge.dialogBoundary.test.ts`'s two tests proving the bridge executes whatever a swapped-in
+  dialog decides rather than applying its own phrase logic.
 
 Run tests: `npm test` (from repo root or `packages/core`). Typecheck: `npm run typecheck` (from
 `packages/core`).

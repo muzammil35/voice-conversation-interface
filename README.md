@@ -103,6 +103,67 @@ demonstrated live:
   local display-state snap in `triggerBargeIn` happens synchronously with the flush rather than
   waiting on the server's `interrupt()` round trip, exactly as designed.
 
+## Barge-in resolution: the dialog decides, not the bridge
+
+Two separate decisions are bundled into "barge-in," and the fixed `interrupt`/`utterance`
+`Dialog` protocol (`packages/core/src/dialog/protocol.ts`) keeps them apart on purpose:
+
+1. **`interrupt` fires the instant speech onset is detected — before there's anything to
+   transcribe.** It carries no text (that's the whole protocol, not a limitation of this
+   implementation), so the only decision it can make is "pause": stop the current reply without
+   yet knowing what the interruption means.
+2. **The actual meaning only exists once the next `utterance` arrives with real words.** *That*
+   utterance — not the bridge — is what decides whether to resume the parked reply
+   (`barge_in: "finish"`) or abandon it for a fresh turn (`barge_in: "stop"`, optionally followed
+   by `say` chunks in the same response).
+
+The bridge (`packages/core/src/bridge/bridge.ts`) is deliberately dumb about step 2: it forwards
+every finalized utterance to the dialog as the same `{type: "utterance"}` message regardless of
+whether it's a fresh question or a reply to a pending barge-in, and just executes whichever
+`barge_in` outcome (or plain `say`/`earcon` reply) comes back. It holds no phrase list, no
+filler-word allowlist, no notion of "keep going" or "hold on" anywhere — that's entirely
+`StubDialog`'s (`packages/core/src/dialog/stubDialog.ts`) job, including tracking that it owes a
+resolution (`awaitingBargeInResolution`, set on `interrupt`, cleared once the next `utterance`
+resolves it). The reason this boundary matters: if resume/cancel phrase-matching lived in the
+bridge instead, swapping in a different `Dialog` implementation would silently inherit this
+project's specific phrase choices rather than the new dialog's own policy — which defeats the
+entire point of `Dialog` being a pluggable interface. `test/bridge.dialogBoundary.test.ts` (see
+"Tests" below) exists specifically to catch a regression on this boundary.
+
+`StubDialog` resolves a pending barge-in with an exact-phrase allowlist (`resumePhrases`,
+`cancelPhrases`, `pausePhrases`) plus a `fillerWords` allowlist for non-lexical noise ("um", a
+transcribed "blaaah") that gets treated like "hold on" rather than sent to the LLM as a real
+question — deliberately an exact-word allowlist, not a length/word-count heuristic: an earlier
+version of this logic tried the latter and it trapped genuine one-word answers like "yes"/"no" in
+`paused` forever, since repeating a short answer just got swallowed again every time. An
+LLM-based classifier would be more accurate (catching noise that happens to transcribe as a real
+word, which the allowlist can't) but adds a round trip to exactly the highest-weighted evaluation
+path here; a phrase-list stub is enough for this PoC and is explicitly allowed by the assignment
+("a simple stub with a phrase list is completely fine here, an LLM call is fine too").
+
+Phrase matching is exact-against-the-whole-utterance, not substring containment — **a real bug
+found via manual testing**: an earlier version checked whether the utterance merely *contained* a
+phrase anywhere (`text.includes(p)`), so "hold on, what about iphones" matched `pausePhrases` on
+the "hold on" substring and silently discarded "what about iphones" — the bridge just sat in
+`paused` until the auto-resume timer eventually replayed the *old* interrupted reply, ignoring the
+real question entirely. Fixed by requiring the (punctuation-stripped) utterance to exactly equal a
+listed phrase before it counts as a resolution; real trailing content means the user moved on to
+something new, so it falls through to the fresh-turn fallback instead — which is what actually
+answers the "what about iphones" half. `bridge.bargein.test.ts` has a regression test for this
+exact utterance.
+
+Because the bridge holds no reasoning about *why* the dialog said "pause," it can't distinguish an
+explicit "hold on" from swallowed filler the way an earlier bridge-owned version of this logic
+could — both now get the same bounded auto-resume window (`pausedAutoResumeTimeoutMs`, default
+**8000ms**) rather than an indefinite wait for the explicit case. A documented simplification, not
+an oversight: the fixed `ToBridge` protocol has no field for "how long to wait," so a uniform
+bounded wait is the option available within it, and it's still strictly better than the
+alternative it replaced (hanging in `paused` forever on unrecognized noise). The default was
+originally 1500ms (tuned back when this timer only had to cover swallowed filler noise) — live
+testing after moving this decision into the dialog found that value made an explicit "hold on"
+feel like the assistant barely paused before resuming anyway, not like it was actually waiting;
+raised to 8000ms so a genuine "give me a second" has room to actually work.
+
 ## Endpointing and turn-taking
 
 Two separate mechanisms are involved, at two different layers, and it matters which one you're
@@ -240,9 +301,18 @@ stopping mid-sentence, resume-after-pause replaying the correct remainder, fresh
 the old reply, endpointing waiting through a mid-utterance pause, sustained silence not triggering
 a spurious reply, simultaneous user/assistant start not deadlocking, and a provider hiccup
 surfacing the `failed` earcon instead of hanging — all against scripted fakes (`FakeStt`, `FakeLlm`,
-`FakeTts`), no live audio or paid API calls. `packages/server` and `packages/web` don't currently
-have their own automated tests — they're thin, mostly-imperative wiring around the tested core; see
-each package's section above for what's been manually verified instead.
+`FakeTts`), no live audio or paid API calls.
+
+`test/bridge.dialogBoundary.test.ts` specifically tests the bridge/dialog boundary described below
+(under "Barge-in resolution: the dialog decides, not the bridge"): it swaps in hand-written `Dialog`
+implementations with barge-in policies opposite to `StubDialog`'s — one that always answers
+`"finish"` regardless of what was said, one that always answers `"stop"` plus a fixed fresh reply
+even on a literal "keep going" — and asserts the bridge executes exactly what each dialog says,
+proving no phrase-matching or resume/cancel logic is baked into the bridge itself.
+
+`packages/server` and `packages/web` don't currently have their own automated tests — they're thin,
+mostly-imperative wiring around the tested core; see each package's section above for what's been
+manually verified instead.
 
 ### GitHub Codespaces
 

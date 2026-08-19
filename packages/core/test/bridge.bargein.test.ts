@@ -261,7 +261,7 @@ describe("barge-in", () => {
     // Staying paused forever after swallowing filler was worse UX than just
     // continuing -- silence after noise usually means the user didn't
     // actually mean to interrupt. pausedAutoResumeTimeoutMs overridden short
-    // here purely so the test doesn't need to wait out the 1500ms default.
+    // here purely so the test doesn't need to wait out the 8000ms default.
     // "blaaah"'s delayMs (20ms) is deliberately well under the timeout
     // (150ms): the timer is now also armed the instant "paused" is entered
     // (not only on a filler swallow -- see resolveInterrupt), so "blaaah"
@@ -364,5 +364,40 @@ describe("barge-in", () => {
     await waitUntil(() => llm.calls.length === 2, { timeoutMs: 2000 });
     expect(llm.calls.length).toBe(2); // fresh turn re-engages the dialog/LLM
     await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+  });
+
+  it("treats 'hold on' followed by a real question in the same breath as a fresh turn, not an indefinite pause", async () => {
+    // Regression test for a real bug found via manual testing: phrase
+    // matching used to check whether the utterance *contained* a phrase
+    // like "hold on" anywhere, not whether the phrase *was* the utterance.
+    // "hold on, what about iphones" contains "hold on" as a substring, so it
+    // used to match pausePhrases and silently discard "what about iphones"
+    // -- the bridge just sat in "paused" until the auto-resume timer fired
+    // and replayed the *old* interrupted reply, ignoring the real question
+    // entirely. A pause phrase should only resolve to "stay paused" when
+    // it's essentially the whole utterance; real trailing content means the
+    // user moved on and this should be a fresh turn instead.
+    const stt = new FakeStt([
+      { text: "tell me a story", final: true },
+      { text: "hold on, what about iphones", final: true, delayMs: 150 },
+    ]);
+    const llm = new FakeLlm({ chunks: ["Once upon a time there was a story."] });
+    const tts = new FakeTts({ chunkCount: 2, delayMs: 20 });
+    const output = new RecordingOutput();
+    const bridge = new Bridge({ stt, tts, dialog: new StubDialog(llm), output });
+
+    void bridge.start(emptyAudioStream());
+    await waitUntil(() => bridge.getState() === "speaking");
+    bridge.interrupt();
+    await waitUntil(() => bridge.getState() === "paused");
+
+    await waitUntil(() => llm.calls.length === 2, { timeoutMs: 2000 });
+    expect(llm.calls.length).toBe(2); // the real question reached the LLM as a fresh turn
+    // FakeLlm.calls stores a reference to the same mutable history array on
+    // every call, so it grows after the fact -- check containment, not the
+    // tail, to avoid asserting against a later push.
+    expect(llm.calls[1]).toContainEqual({ role: "user", content: "hold on, what about iphones" });
+    await waitUntil(() => bridge.getState() === "listening", { timeoutMs: 2000 });
+    expect(bridge.getState()).toBe("listening"); // did not get stuck waiting on the auto-resume timer
   });
 });
