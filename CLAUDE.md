@@ -566,6 +566,97 @@ Run tests: `npm test` (from repo root or `packages/core`). Typecheck: `npm run t
   Not yet verified: real providers, mobile browsers, barge-in via actual mic input (blocked on
   either real keys or a longer scripted fallback — the current no-keys `FakeStt` fallback in
   `config.ts` is single-turn).
+- **Visual redesign, ported from a dropped-in reference, not built from scratch.** The user placed
+  a standalone Next.js/Tailwind/shadcn "v0" scaffold at the repo-root `voice-agent-interface/`
+  directory as a styling example (violet/oklch palette, serif+mono type pairing, a glass 3D orb with
+  a grid floor/halo/orbit rings, left-accent transcript lines instead of chat bubbles). That
+  directory is reference-only — untracked, not a workspace member (`workspaces: ["packages/*"]` in
+  the root `package.json` doesn't match a root-level directory), not wired into the build or deploy
+  in any way. The same *visual result* was hand-ported into `packages/web`'s existing plain-CSS Vite
+  setup as plain CSS classes (`App.css`) rather than pulling in Tailwind v4/shadcn/base-ui/Next.js
+  fonts — those are a much bigger structural change than a restyle warrants, and this app already has
+  a working plain-CSS system. Fonts (DM Sans/IBM Plex Mono/Instrument Serif) load via Google Fonts
+  `<link>` tags in `index.html` instead of `next/font` (Next-only). `lucide-react` was added as a
+  real new dependency (icons throughout the reference are lucide, and hand-drawing that many icons
+  as inline SVG wasn't worth it against a small, standard, tree-shakeable icon package).
+  - **Reverses an earlier decision, deliberately.** `App.tsx` previously had a comment: "Visual
+    state label removed for a cleaner look — the orb and the button's own color/motion now carry
+    that." The reference makes a large visible state label (mono eyebrow + big serif title + detail
+    line) a centerpiece of the layout, so `StateIndicator.tsx` was rewritten to render that directly
+    instead of only being a hidden `aria-live` region. It still doubles as the live region (a
+    visible text change isn't announced to screen readers on its own without one), so there's no
+    separate hidden duplicate anymore — one component, one job, still accessible.
+  - **Kept this app's own 5-state color convention instead of the reference's simpler 4-state one.**
+    The reference only models `idle/listening/speaking/interrupted` (single violet hue for
+    listening+speaking, red for interrupted). This app's real `BridgeState` has five states
+    including `thinking`, which the reference has no equivalent for. Rather than collapsing that
+    distinction to fit the reference, every orb/ring/halo/core color derives from one CSS custom
+    property (`--orb-color`, redefined per `.state-*` class, read by children via normal CSS
+    inheritance) so this app's already-established per-state hues (violet/listening, amber/thinking,
+    green/speaking, red/paused) drive the *same* visual mechanics the reference uses for its
+    two states — `color-mix(in oklch, var(--orb-color) X%, ...)` throughout instead of hardcoded
+    per-state color literals, so a new state only ever needs one `--orb-color` line, not a
+    parallel copy of every gradient/shadow/glow rule.
+  - **Dropped the reference's fake/decorative chrome rather than faking equivalents.** The mock had
+    a fake session number, an "end-to-end encrypted" badge (not always true — local dev runs over
+    plain `ws://`, only the Cloud Run deployment is `wss://`), a fake "96% clarity" voice-activity
+    bar with no real signal behind it, and non-functional settings/more-options/avatar buttons that
+    do nothing on click. All omitted rather than reproduced — this is a PoC for a specific person's
+    voice sessions, not a multi-user product, so avatars/settings have nothing real to represent, and
+    a dead-looking clickable button or a fabricated metric is worse than not having one. Replaced
+    with things that are actually real: a live elapsed-session clock (`App.tsx`, starts on `connect`,
+    resets on `disconnect`), a status pill driven by the real `connected` boolean, and a footer line
+    naming the actual provider pipeline (Deepgram → Claude → ElevenLabs) instead of a fake version
+    string.
+  - Verified visually in a real Chrome tab: all five orb states (idle/listening/thinking/speaking/
+    paused), the two-column desktop layout and single-column mobile stack (breakpoint at 880px),
+    and real transcript content rendering in the new left-accent line style. `npm run typecheck`,
+    `packages/web`'s production build, and the full `packages/core` test suite (unaffected by a
+    web-only change) all still pass.
+  - **Real bug, found via manual testing (user-reported) right after the redesign shipped**: in a
+    windowed (non-fullscreen) Mac browser, roughly half the app was genuinely unreachable, not just
+    scrolled off-screen. Root cause: `html, body, #root { overflow: hidden }` (all axes) plus
+    `.voice-app { height: 100% }` was inherited from the original compact layout, on the explicit
+    assumption ("a fixed single-viewport app") that everything always fit one viewport — true then,
+    broken now, since this redesign's two cards each carry their own `min-height` (300px/320px) that,
+    stacked with the header/footer, can exceed a modest windowed browser's height. With overflow
+    fully hidden and `.voice-app` locked to exactly 100%, the excess wasn't scrolled-and-hidden, it
+    was unreachable — no scrollbar, nothing to scroll. Fixed by changing to `overflow-x: hidden`
+    only (vertical scroll now allowed) and `.voice-app { min-height: 100% }` (can grow past the
+    viewport instead of being clamped to it), plus trimming both cards' floors from 300px/320px to
+    240px so scrolling is rarely needed in the first place. Safe to re-allow page scroll now, unlike
+    when the original "no scroll" decision was made: that decision was also about avoiding
+    scrollbar flicker from decorative glow/halo overflow bleeding to the viewport edge, but this
+    redesign's decorative elements are already self-contained per-card (`.orb-card`'s own
+    `overflow: hidden` clips them), so the outer page no longer needs to hide overflow for that
+    reason either. Verified by resizing an actual browser window down to ~818×475 and confirming a
+    real scrollbar appears and both cards remain fully reachable, instead of the previous silent
+    clip.
+  - **The fix above over-corrected — real bug, found via manual testing (user-reported) right after
+    it shipped: as the transcript grew, `.orb-card` grew right along with it**, instead of the
+    transcript scrolling internally on its own. Root cause: `.voice-app { min-height: 100% }` (from
+    the fix above) has no ceiling, so `.main-grid`'s `flex: 1; min-height: 0;` had nothing to bound
+    itself against — `.main-grid`, then `.transcript-card`'s natural content height, then (since
+    `.orb-card` shares the same grid row and grid items default to `align-items: stretch`)
+    `.orb-card` too, all just grew to fit however many transcript lines existed. `.transcript`'s own
+    `flex: 1; min-height: 0; overflow-y: auto` never got a chance to activate, because nothing above
+    it in the chain ever hit a real limit for it to scroll *within*. Both this bug and the one above
+    turn out to be the same fix, not opposing ones: `.voice-app` needed a firm `height: 100%` (a
+    ceiling, restored from before) **and its own `overflow-y: auto`** (scoped down from where it
+    used to live on `html`/`body`/`#root`) — capping `.voice-app` re-bounds the whole chain so
+    `.transcript` is finally the thing that scrolls, while the `overflow-y: auto` on `.voice-app`
+    itself is what still catches the short-window case from the previous fix instead of clipping it
+    again. Also added `.orb-card { flex: 0 0 auto }` / `.transcript-card { flex: 1 }` for the
+    stacked (<880px) layout specifically, so leftover vertical space there goes to the transcript,
+    not split evenly or left empty — ignored harmlessly at ≥880px, where the grid's default
+    `align-items: stretch` handles sizing instead. Verified by injecting 40 transcript lines at a
+    normal viewport size: `.orb-card`'s `getBoundingClientRect().height` was measured identical
+    before and after (confirming it didn't grow), `.transcript.scrollHeight` (4285px) far exceeded
+    its `clientHeight` (525px) (confirming it's genuinely scrolling internally), and
+    `document.documentElement.scrollHeight` never exceeded `window.innerHeight` (confirming the
+    growth never leaked to the page level) — then re-verified the short-window fallback from the
+    previous fix still works by forcing `.voice-app` to an artificially short height and confirming
+    it, not the page, becomes scrollable.
 
 ## Known gap (identified, not yet fixed — deprioritized, see chat history)
 
