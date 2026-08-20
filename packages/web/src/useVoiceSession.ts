@@ -107,6 +107,68 @@ export interface VoiceSession {
   disconnect: () => void;
 }
 
+// connect() had no error handling at all until this was added: a rejected
+// getUserMedia() (denied permission, no mic device, insecure context, an
+// OS-level grab failure) or a failed addModule() propagated straight out of
+// the hook with no setError call anywhere on that path. App.tsx's caller
+// only console.error'd it — the error banner never rendered anything, so a
+// real permission denial on mobile was indistinguishable from the button
+// silently doing nothing. DOMException.name is the only reliable signal
+// getUserMedia gives for *why* it failed (the message string isn't
+// standardized across browsers), so switch on that rather than trying to
+// pattern-match err.message.
+// Coarse UA sniff, deliberately not trying to distinguish iOS vs. Android or
+// identify the specific browser: this only ever gates one extra advisory
+// sentence in an error message, never actual behavior, so a false
+// positive/negative here just means a slightly-off tip, not a broken
+// feature — not worth a more precise (and more fragile) detection method.
+function isMobileDevice(): boolean {
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
+function describeConnectError(err: unknown): string {
+  // Checked first, ahead of the DOMException branch below: on an insecure
+  // origin (plain http://, not localhost) browsers don't expose
+  // navigator.mediaDevices at all, so `navigator.mediaDevices.getUserMedia`
+  // throws a plain TypeError ("Cannot read properties of undefined") before
+  // a permission prompt ever has a chance to appear — a completely different
+  // failure than the user denying the mic, but easy to mistake for one from
+  // the outside ("mic doesn't work") since both end up erroring out of the
+  // same call. Caught explicitly here so that case gets a message that
+  // actually points at the real cause instead of falling through to the
+  // generic fallback below.
+  if (!window.isSecureContext) {
+    return "Microphone needs HTTPS.";
+  }
+  if (err instanceof DOMException) {
+    switch (err.name) {
+      case "NotAllowedError":
+        // Kept to one short sentence per platform, not a full instructions
+        // dump — this is a status banner, not a help page. The mobile
+        // variant exists because live testing on iOS Chrome found the
+        // in-browser site setting alone doesn't fix it there; mic access is
+        // also gated at the OS level, per-app. Reload after changing either
+        // setting — most mobile browsers cache the denial for the current
+        // page load.
+        return isMobileDevice()
+          ? "Mic access denied. Check this app's mic permission in your phone's Settings, then reload."
+          : "Mic access denied. Allow it in site settings, then reload.";
+      case "NotFoundError":
+        return "No microphone found.";
+      case "NotReadableError":
+        return "Microphone is in use by another app.";
+      case "SecurityError":
+        return "Microphone needs HTTPS.";
+      default:
+        return `Couldn't access the microphone (${err.name}).`;
+    }
+  }
+  if (!navigator.mediaDevices) {
+    return "This browser doesn't support microphone access.";
+  }
+  return "Couldn't start the session. Try again.";
+}
+
 export function useVoiceSession(): VoiceSession {
   const [connected, setConnected] = useState(false);
   const [state, setState] = useState<BridgeState>("idle");
@@ -193,6 +255,25 @@ export function useVoiceSession(): VoiceSession {
     transcriptStateRef.current = initialTranscriptState();
     setTranscript([]);
 
+    try {
+      await connectInner();
+    } catch (err) {
+      console.error(err);
+      setError(describeConnectError(err));
+      // Undo whatever partially succeeded before the failure (e.g. the mic
+      // stream was granted but addModule() then threw) so a retry doesn't
+      // reuse closed/half-open resources.
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+      void ctxRef.current?.close();
+      ctxRef.current = null;
+      wsRef.current?.close();
+      wsRef.current = null;
+      setConnected(false);
+    }
+  }, []);
+
+  async function connectInner() {
     const stream = await navigator.mediaDevices.getUserMedia({
       // noiseSuppression off: it was attenuating quieter speech before
       // Silero ever saw it, working against the lowered
@@ -504,7 +585,7 @@ export function useVoiceSession(): VoiceSession {
     ws.onerror = () => setError("Connection to server failed.");
 
     setConnected(true);
-  }, [disconnect]);
+  }
 
   return { connected, state, transcript, error, connect, disconnect };
 }

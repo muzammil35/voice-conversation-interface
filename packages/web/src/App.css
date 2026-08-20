@@ -199,6 +199,13 @@ button {
   padding: 0.6rem 0.8rem;
   border-radius: 10px;
   font-size: 0.85rem;
+  /* Bounds the banner to 2 lines regardless of message length, so a longer
+     error text (translated browser strings, an unanticipated DOMException
+     name, etc.) can't push the rest of the layout down further than this. */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* ---- Main grid: orb card + transcript card --------------------------------- */

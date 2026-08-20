@@ -484,3 +484,15 @@ the repo root tracks current project state and open items, including one known, 
 deferred gap: an interrupted reply can occasionally truncate rather than fully resume on "keep
 going" (see `CLAUDE.md`'s "Known gap" section for the mechanism and the two fixes under
 consideration).
+
+**Transcript is sentence-granular, not word-level — a barge-in mid-sentence discards that whole
+sentence from the transcript, even though the audio already played.** The fixed `TTS` interface
+(`synthesizeStream(text: string)`) returns raw PCM with no per-word timing, visemes, or alignment
+anywhere in the pipeline, so there's no sub-sentence boundary to reveal against on a cut-off. A
+sentence's transcript line only ever appears once its audio is confirmed *played* (see
+`useVoiceSession.ts`'s pending-finals mechanism above), and a flush from barge-in discards whatever
+sentence was in flight outright rather than showing a partial line — so if the assistant is cut off
+partway through a sentence, what the user *heard* out loud can be slightly ahead of what the
+transcript ends up showing. Worth calling out live in the demo: barge in mid-sentence and point out
+the transcript stops at the last fully-played sentence, not mid-word, even though audio was
+audibly still going when the interrupt landed.
