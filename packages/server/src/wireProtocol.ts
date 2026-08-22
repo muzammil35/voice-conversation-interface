@@ -13,7 +13,13 @@ import type { BridgeState, EarconSound, TranscriptDelta } from "@voice-agent/cor
 
 // ---- Client -> server (JSON text frames) ----------------------------------
 
-export type ClientMessage = { type: "interrupt" };
+// "played" acks a specific audio chunk (by the seq WsBridgeOutput assigned
+// it, in send order — see that file) as actually rendered to the speaker,
+// not just received. Bridge.paceForPlayback waits on these (with a
+// timed-out sleep-based estimate as a fallback ceiling — see its doc
+// comment) to track real playback instead of only guessing it from byte
+// length.
+export type ClientMessage = { type: "interrupt" } | { type: "played"; seq: number };
 
 // ---- Server -> client (JSON text frames) -----------------------------------
 
@@ -27,6 +33,7 @@ export function parseClientMessage(raw: string): ClientMessage | null {
   try {
     const msg = JSON.parse(raw);
     if (msg && msg.type === "interrupt") return { type: "interrupt" };
+    if (msg && msg.type === "played" && typeof msg.seq === "number") return { type: "played", seq: msg.seq };
     return null;
   } catch {
     return null;

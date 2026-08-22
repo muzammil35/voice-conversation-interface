@@ -146,7 +146,7 @@ export class Bridge {
       return;
     }
 
-    turn.aborted = true;
+    turn.markAborted();
     this.currentTurn = null;
     this.clearPauseTimer();
     void this.resolveInterrupt(turn);
@@ -350,7 +350,7 @@ export class Bridge {
       }
     } catch (err) {
       if (this.currentTurn === turn) this.currentTurn = null;
-      turn.aborted = true;
+      turn.markAborted();
       this.handleError(err);
     }
   }
@@ -368,7 +368,7 @@ export class Bridge {
       }
     } catch (err) {
       if (this.currentTurn === turn) this.currentTurn = null;
-      turn.aborted = true;
+      turn.markAborted();
       this.handleError(err);
     }
   }
@@ -430,8 +430,8 @@ export class Bridge {
     this.setState("speaking");
     for await (const chunk of this.tts.synthesizeStream(sentence)) {
       if (turn.aborted) break;
-      this.output.onAudioChunk(chunk);
-      await this.paceForPlayback(chunk, turn);
+      const seq = this.output.onAudioChunk(chunk);
+      await this.paceForPlayback(chunk, seq, turn);
     }
     if (!turn.aborted) {
       this.output.onTranscriptDelta({ speaker: "assistant", text: sentence, final: true });
@@ -448,19 +448,30 @@ export class Bridge {
   // lands *after* the bridge already considers the turn over, hits the
   // no-op branch (see interrupt()'s no-live-turn branch), and the next
   // utterance gets treated as a fresh turn instead of resumed. Found
-  // live: barge-in never reached "paused" at all. Pacing emission to roughly
-  // real playback speed keeps "still speaking" honest. Checked in small
-  // increments rather than one sleep(fullDuration) so a genuine interrupt()
-  // is still noticed promptly instead of waiting out the whole chunk.
-  private async paceForPlayback(chunk: AudioChunk, turn: Turn): Promise<void> {
+  // live: barge-in never reached "paused" at all.
+  //
+  // This used to be a plain sleep computed from the chunk's byte length — an
+  // *estimate* of playback duration that assumed zero network/queueing
+  // delay. Replaced with a real acknowledgement from the client
+  // (BridgeOutput.waitForPlayback, backed by the playback worklet's own
+  // "played" message — see useVoiceSession.ts) so "still speaking" tracks
+  // when the audio was actually heard, not just how long it theoretically
+  // should have taken. The byte-length estimate isn't gone: it's still
+  // passed as waitForPlayback's timeout ceiling, a safety net for an
+  // implementation with no ack channel at all (RecordingOutput in tests) or
+  // a dropped ack (a connection hiccup) — but how much slack (if any) to add
+  // on top of it before actually giving up is an implementation concern, not
+  // this file's: WsBridgeOutput pads it for real network/queueing delay,
+  // while RecordingOutput in tests deliberately doesn't, so this estimate
+  // still paces tests exactly as the old plain sleep did. Raced against
+  // turn.whenAborted() rather than polled in ticks (the old approach) so a
+  // genuine interrupt() is noticed the instant it happens, not on the next
+  // tick.
+  private async paceForPlayback(chunk: AudioChunk, seq: number, turn: Turn): Promise<void> {
+    if (turn.aborted) return;
     const bytesPerSample = 2; // PCM16
-    const tickMs = 20;
-    let remainingMs = (chunk.length / bytesPerSample / this.options.audioSampleRateHz) * 1000;
-    while (remainingMs > 0 && !turn.aborted) {
-      const wait = Math.min(tickMs, remainingMs);
-      await new Promise((resolve) => setTimeout(resolve, wait));
-      remainingMs -= wait;
-    }
+    const estimatedMs = (chunk.length / bytesPerSample / this.options.audioSampleRateHz) * 1000;
+    await Promise.race([this.output.waitForPlayback(seq, estimatedMs), turn.whenAborted()]);
   }
 
   // ---- Barge-in resolution ---------------------------------------------

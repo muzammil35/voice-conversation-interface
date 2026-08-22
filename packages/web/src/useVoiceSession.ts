@@ -313,6 +313,15 @@ export function useVoiceSession(): VoiceSession {
       if (event.data.type === "played" && typeof event.data.seq === "number") {
         playedSeqRef.current = event.data.seq;
         drainPendingFinals();
+        // Tells the bridge this chunk was genuinely heard, not just sent —
+        // see Bridge.paceForPlayback/WsBridgeOutput.waitForPlayback. This
+        // seq is a purely local count of binary frames received (see
+        // audioSeqRef above); it lines up with the server's own send-order
+        // seq by construction, since WS preserves per-connection message
+        // order and every send has exactly one corresponding receive here.
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "played", seq: event.data.seq }));
+        }
         return;
       }
       if (event.data.type === "drained") {

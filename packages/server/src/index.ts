@@ -51,6 +51,7 @@ wss.on("connection", (ws: WebSocket) => {
     if (isBinary) return; // audio frames are consumed by audioStreamFromWs below
     const msg = parseClientMessage(data.toString());
     if (msg?.type === "interrupt") bridge.interrupt();
+    else if (msg?.type === "played") output.onPlayedAck(msg.seq);
   });
 
   // Not awaited: start() only resolves when the session's audio stream

@@ -24,7 +24,29 @@ export class Turn {
   readonly collectedRemainder: string[] = [];
   consumeQueuePromise: Promise<void> = Promise.resolve();
 
+  private abortWaiters: (() => void)[] = [];
+
   remainder(): string[] {
     return this.collectedRemainder;
+  }
+
+  /** Sets `aborted` and wakes anything waiting on `whenAborted()` — the
+   * single mutator for this flag so a waiter (see Bridge.paceForPlayback)
+   * can never be left hanging on a turn that was aborted via a direct
+   * field write instead. */
+  markAborted(): void {
+    this.aborted = true;
+    const waiters = this.abortWaiters;
+    this.abortWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  /** Resolves the instant this turn is aborted — already-resolved
+   * immediately if it's aborted now. Used to race against a bounded wait
+   * (e.g. BridgeOutput.waitForPlayback) so an interrupt is noticed the
+   * moment it happens rather than only after that wait's own timeout. */
+  whenAborted(): Promise<void> {
+    if (this.aborted) return Promise.resolve();
+    return new Promise((resolve) => this.abortWaiters.push(resolve));
   }
 }

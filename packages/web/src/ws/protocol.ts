@@ -8,7 +8,7 @@ import type { BridgeState, EarconSound, TranscriptDelta } from "@voice-agent/cor
  * straight from @voice-agent/core as `import type`, so it's erased at
  * build time and never actually bundled.
  */
-export type ClientMessage = { type: "interrupt" };
+export type ClientMessage = { type: "interrupt" } | { type: "played"; seq: number };
 
 export type ServerMessage =
   | { type: "state"; state: BridgeState }
