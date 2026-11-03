@@ -2,7 +2,8 @@
 // pushes Float32 chunks (already decoded from incoming PCM16) as they
 // arrive over the WebSocket, and process() drains them into the output
 // one sample at a time. "flush" clears the queue synchronously, so the
-// very next render quantum — worst case ~2.7ms at 48kHz — goes silent.
+// very next render quantum — 128 samples, worst case 8ms at the 16kHz
+// context rate (audio/constants.ts) — goes silent.
 // That's what actually delivers the barge-in "no audio tail" guarantee;
 // everything upstream (WS -> bridge -> here) only needs to stop *sending*
 // audio, not stop it in time, because this is where playback truly ends.
@@ -23,6 +24,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       } else if (msg.type === "flush") {
         this.queue = [];
         this.readOffset = 0;
+        this.reportSilence = true;
       }
     };
   }
@@ -53,6 +55,13 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     // doesn't know is still playing.
     if (hadAudio && this.queue.length === 0) {
       this.port.postMessage({ type: "drained" });
+    }
+    // First quantum rendered after a flush, i.e. the moment output actually
+    // went silent — the end point of the barge-in latency measurement
+    // (see audio/latencyProbe.ts).
+    if (this.reportSilence) {
+      this.reportSilence = false;
+      this.port.postMessage({ type: "silenced" });
     }
     return true;
   }

@@ -11,6 +11,7 @@ import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.wasm?url";
 import ortWasmMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.mjs?url";
 import type { BridgeState, TranscriptDelta } from "@voice-agent/core";
 import { SAMPLE_RATE } from "./audio/constants";
+import { BargeInLatencyProbe } from "./audio/latencyProbe";
 import { playEarcon } from "./audio/earcons";
 import { parseServerMessage } from "./ws/protocol";
 import { applyTranscriptDelta, initialTranscriptState, type TranscriptLine } from "./transcript";
@@ -309,7 +310,12 @@ export function useVoiceSession(): VoiceSession {
     playbackAudioEl.srcObject = playbackDest.stream;
     playbackAudioElRef.current = playbackAudioEl;
     void playbackAudioEl.play();
+    const latencyProbe = new BargeInLatencyProbe(ctx);
     playbackNode.port.onmessage = (event: MessageEvent<{ type: string; seq?: number }>) => {
+      if (event.data.type === "silenced") {
+        latencyProbe.markSilenced();
+        return;
+      }
       if (event.data.type === "played" && typeof event.data.seq === "number") {
         playedSeqRef.current = event.data.seq;
         drainPendingFinals();
@@ -396,6 +402,7 @@ export function useVoiceSession(): VoiceSession {
           `bridgeState=${stateRef.current} isPlaying=${isPlayingRef.current}`,
       );
       interruptFiredRef.current = true;
+      latencyProbe.markOnset();
       // Flush locally first: this is what actually delivers "no audio
       // tail" — it doesn't wait on a network round trip. The WS message
       // tells the bridge so it can stop generating and resolve the
@@ -490,7 +497,9 @@ export function useVoiceSession(): VoiceSession {
       // only the lines that mean something here: `[barge-in] VAD onset
       // detected` (an interrupt actually fired) or `[barge-in] VAD misfire`
       // (detected, but too short to count — see VAD_MIN_SPEECH_MS above).
-      onSpeechStart: () => {},
+      // Still overridden rather than left default, but now also the start
+      // point of the barge-in latency measurement (audio/latencyProbe.ts).
+      onSpeechStart: () => latencyProbe.markSpeechStart(),
       // interruptFiredRef dedupes repeat interrupt() sends within one
       // continuous utterance — its natural lifecycle is the user's own
       // speech segment, not the assistant's state. Resetting it here (segment
